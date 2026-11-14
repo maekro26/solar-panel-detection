@@ -78,7 +78,8 @@ export function StreamTab(props: { detectors: DetectorInfo[]; options: Options; 
         </label>
         <p className="muted">
           RTSP, RTMP, SRT or HTTP(S). A drone that can only publish (DJI: “RTMP live”) sends to the relay at{" "}
-          <code>rtmp://&lt;this-host&gt;:1935/drone1</code>; watch it here as <code>rtsp://mediamtx:8554/drone1</code>.
+          <code>rtmp://&lt;this-host&gt;:1935/drone1?user=&lt;user&gt;&amp;pass=&lt;password&gt;</code> (the publish login from the
+          server&rsquo;s <code>.env</code>); watch it here as <code>rtsp://mediamtx:8554/drone1</code>.
         </p>
         <OptionsPanel detectors={props.detectors} value={props.options} onChange={props.onOptions} disabled={stream !== null} />
         {stream ? (

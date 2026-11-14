@@ -54,6 +54,7 @@ repository settings:
 
 - variable `DOCKERHUB_REPOSITORY` (`namespace/name`), secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`.
 
+The backend image is about 2.8 GB (CPU PyTorch, Ultralytics, OpenCV, ffmpeg); the web image is about 90 MB.
 Both images go to that **one** repository, told apart by tag (`backend-latest`, `web-latest`, `backend-<sha>`, ...),
 because a free Docker Hub account has a single private repository. Before pushing, `scripts/dockerhub_private.py`
 checks that the repository is private and stops the job if it is public; create the repository as private by hand
