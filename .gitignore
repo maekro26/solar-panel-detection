@@ -1,0 +1,29 @@
+# trained weights: copied in with scripts/sync_weights.sh, mounted into the backend container, never committed
+weights/
+*.pt
+*.onnx
+
+# local settings and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Node
+node_modules/
+dist/
+coverage/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/

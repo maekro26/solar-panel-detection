@@ -1,0 +1,133 @@
+name: CI
+
+# Every push and pull request: lint, tests with a coverage floor of 80 %, and a build of both images.
+# Pushes to main and v* tags also publish the images to a PRIVATE Docker Hub repository, once these are set
+# (Settings > Secrets and variables > Actions):
+#   variable  DOCKERHUB_REPOSITORY   namespace/name, e.g. yourname/pv-inspect
+#   secret    DOCKERHUB_USERNAME
+#   secret    DOCKERHUB_TOKEN        a Docker Hub access token with read and write permission
+# Both images go to that one repository, told apart by tag: backend-latest, web-latest, backend-<sha>, ...
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend:
+    name: Backend (lint, tests, coverage)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install what OpenCV and the video tests need
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libgl1 libglib2.0-0
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install dependencies (without the model libraries; the tests use a stand-in model)
+        run: uv sync --frozen
+      - name: Lint
+        run: |
+          uv run ruff check src tests ../scripts
+          uv run ruff format --check src tests ../scripts
+      - name: Tests (fails under 80 % coverage, see pyproject.toml)
+        run: uv run pytest --cov --cov-report=term-missing --cov-report=xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: backend-coverage
+          path: backend/coverage.xml
+          if-no-files-found: ignore
+
+  web:
+    name: Web (lint, types, tests, coverage, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Tests (fails under 80 % coverage, see vite.config.ts)
+        run: npm run test:coverage
+      - run: npm run build
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: web-coverage
+          path: web/coverage/lcov.info
+          if-no-files-found: ignore
+
+  images:
+    name: Image (${{ matrix.service }})
+    needs: [backend, web]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [backend, web]
+    env:
+      REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY }}
+      # Publish on pushes to main and tags, never from pull requests, and only once a repository is configured.
+      PUBLISH: ${{ github.event_name == 'push' && vars.DOCKERHUB_REPOSITORY != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Say why nothing is published
+        if: github.event_name == 'push' && env.PUBLISH != 'true'
+        run: echo "::warning::DOCKERHUB_REPOSITORY is not set, so the image is built but not pushed."
+
+      # Docker Hub makes a repository public when it is created by a push. This step stops the job unless the
+      # repository already exists as private (it creates it as private if it does not exist at all).
+      - name: Refuse to publish unless the Docker Hub repository is private
+        if: env.PUBLISH == 'true'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: python3 scripts/dockerhub_private.py "$REPOSITORY"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: env.PUBLISH == 'true'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REPOSITORY || 'pv-inspect' }}
+          flavor: latest=false
+          tags: |
+            type=sha,format=short,prefix=${{ matrix.service }}-
+            type=raw,value=${{ matrix.service }}-latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}},prefix=${{ matrix.service }}-
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.service }}
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}

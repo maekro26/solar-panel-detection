@@ -1,0 +1,607 @@
+"""The HTTP and WebSocket API, end to end through the real app (fake models, real decoding, real video files)."""
+
+import json
+import threading
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocketDisconnect
+
+from pvinspect.api import create_app
+from pvinspect.api.limits import BodyLimitMiddleware
+from pvinspect.config import MIB
+from pvinspect.detection import DetectorRegistry
+from pvinspect.encoder import ffmpeg_path
+from pvinspect.imaging import decode_image
+from pvinspect.streams import StreamManager
+
+from .conftest import FakeSource, gray_frame, jpeg, png, thermal_frame, visible_frame, wait_until, write_video
+
+URL = "rtsp://203.0.113.7:8554/drone1"
+needs_ffmpeg = pytest.mark.skipif(ffmpeg_path() is None, reason="ffmpeg is not installed")
+
+
+def image(frame=None, name="frame.jpg"):
+    return {"file": (name, jpeg(thermal_frame() if frame is None else frame), "image/jpeg")}
+
+
+@pytest.fixture
+def make_client(settings, registry):
+    """A client on an app whose stream manager plays the given fake sources instead of opening URLs."""
+    clients = []
+
+    def make(sources=(), registry_=None, **overrides):
+        config = settings.model_copy(update=overrides)
+        queue = list(sources)
+        reg = registry_ or registry
+        streams = StreamManager(
+            reg, config, source_factory=lambda url: queue.pop(0), resolver=lambda host: ["203.0.113.7"]
+        )
+        client = TestClient(create_app(config, registry=reg, streams=streams))
+        client.__enter__()
+        clients.append(client)
+        return client
+
+    yield make
+    for client in clients:
+        client.__exit__(None, None, None)
+
+
+# ---- basics ------------------------------------------------------------------------------------------------------
+
+
+def test_healthz(client):
+    assert client.get("/healthz").json() == {"status": "ok", "version": "0.1.0", "detectors_ready": 3}
+
+
+def test_healthz_without_weights_still_answers(settings, tmp_path):
+    with TestClient(create_app(settings.model_copy(update={"weights_dir": tmp_path / "none"}))) as client:
+        assert client.get("/healthz").json()["detectors_ready"] == 0
+
+
+def test_detectors_are_listed(client):
+    detectors = client.get("/api/v1/detectors").json()
+    assert [d["key"] for d in detectors] == ["dmpv-yolov8n", "dmpv-yolo12n", "closeup-yolov8n"]
+    assert detectors[0]["modalities"] == ["ir", "rgb"] and detectors[0]["ready"]
+
+
+def test_the_api_describes_itself(client):
+    paths = client.get("/openapi.json").json()["paths"]
+    assert {"/api/v1/images", "/api/v1/videos", "/api/v1/streams", "/api/v1/streams/{stream_id}/mjpeg"} <= set(paths)
+
+
+# ---- images ------------------------------------------------------------------------------------------------------
+
+
+def test_a_thermal_image_is_detected_with_the_thermal_model(client, backends):
+    response = client.post("/api/v1/images", files=image())
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["width"], body["height"], body["modality"], body["recoloured"]) == (160, 120, "ir", False)
+    assert body["detector"] == "dmpv-yolov8n"
+    assert body["counts"] == {"Single Hotspot": 1}
+    assert body["detections"] == [
+        {"box": [10.0, 10.0, 50.0, 50.0], "cls": "Single Hotspot", "conf": 0.9, "track_id": None}
+    ]
+    assert list(backends) == ["yolov8n_ir"]
+
+
+def test_a_visible_png_goes_to_the_visible_model(client, backends):
+    response = client.post("/api/v1/images", files={"file": ("photo.png", png(visible_frame()), "image/png")})
+    assert response.json()["modality"] == "rgb"
+    assert response.json()["counts"] == {"Bird Droppings": 1}
+    assert list(backends) == ["yolov8n_rgb"]
+
+
+def test_a_grayscale_thermal_image_is_reported_as_recoloured(client):
+    body = client.post("/api/v1/images", files=image(gray_frame())).json()
+    assert (body["modality"], body["recoloured"]) == ("ir", True)
+
+
+def test_image_options_are_applied(client, backends):
+    options = {"detector": "dmpv-yolo12n", "modality": "rgb", "conf": 0.85, "iou": 0.5, "show_all": True}
+    body = client.post("/api/v1/images", files=image(), data={"options": json.dumps(options)}).json()
+    assert body["modality"] == "rgb"
+    assert body["counts"] == {"Single Hotspot": 1}, "show_all keeps the thermal class; conf 0.85 drops the 0.8 box"
+    assert backends["yolo12n_rgb"].calls == [{"shape": (120, 160, 3), "conf": 0.85, "iou": 0.5}]
+
+
+def test_render_answers_with_the_annotated_picture(client):
+    response = client.post("/api/v1/images?render=true", files=image())
+    assert response.headers["content-type"] == "image/jpeg"
+    assert decode_image(response.content).shape == (120, 160, 3)
+    assert response.content != jpeg(thermal_frame())
+
+
+def test_large_images_are_scaled_and_the_answer_says_to_what(make_client):
+    client = make_client(max_image_side=100)
+    body = client.post("/api/v1/images", files=image(thermal_frame(400, 200))).json()
+    assert (body["width"], body["height"]) == (100, 50)
+
+
+@pytest.mark.parametrize(
+    ("options", "problem"),
+    [
+        ('{"conf": 7}', "conf"),
+        ('{"modality": "x-ray"}', "modality"),
+        ("not json", ""),
+        ("[1, 2]", ""),
+    ],
+)
+def test_bad_image_options_are_explained(client, options, problem):
+    response = client.post("/api/v1/images", files=image(), data={"options": options})
+    assert response.status_code == 422
+    errors = response.json()["detail"]
+    assert errors and all("input" not in e and "url" not in e for e in errors)
+    if problem:
+        assert errors[0]["loc"] == [problem]
+
+
+def test_a_file_that_is_not_an_image_is_refused(client):
+    response = client.post("/api/v1/images", files={"file": ("x.jpg", b"#EXTM3U\nhttp://example.com", "image/jpeg")})
+    assert response.status_code == 415
+    assert "not a supported image" in response.json()["detail"]
+
+
+def test_an_image_needs_a_file(client):
+    assert client.post("/api/v1/images").status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("options", "status", "words"),
+    [
+        ({"detector": "nope"}, 404, "unknown detector"),
+        ({"detector": "closeup-yolov8n"}, 422, "visible-light input only"),
+    ],
+)
+def test_detector_problems_have_their_own_status(client, options, status, words):
+    response = client.post("/api/v1/images", files=image(), data={"options": json.dumps(options)})
+    assert response.status_code == status
+    assert words in response.json()["detail"]
+
+
+def test_missing_weights_answer_503(make_client, tmp_path):
+    client = make_client(registry_=DetectorRegistry(tmp_path))
+    response = client.post("/api/v1/images", files=image())
+    assert response.status_code == 503
+    assert "yolov8n_ir.pt" in response.json()["detail"]
+
+
+def test_an_image_over_the_limit_is_refused(make_client):
+    client = make_client(max_image_bytes=1000)
+    response = client.post("/api/v1/images", files=image())
+    assert response.status_code == 413
+    assert "the image is larger" in response.json()["detail"]
+
+
+# ---- body limits -------------------------------------------------------------------------------------------------
+
+
+def test_an_upload_far_over_the_limit_is_refused_before_it_is_read(make_client):
+    client = make_client(max_image_bytes=1000)
+    response = client.post(
+        "/api/v1/images", files={"file": ("big.jpg", b"\xff\xd8\xff" + b"0" * (2 * MIB), "image/jpeg")}
+    )
+    assert response.status_code == 413
+    assert "request body is larger" in response.json()["detail"]
+
+
+def test_a_body_that_does_not_declare_its_length_is_cut_off_at_the_limit(client):
+    def chunks():
+        for _ in range(3):
+            yield b"x" * MIB
+
+    response = client.post("/api/v1/streams", content=chunks(), headers={"content-type": "application/json"})
+    assert response.status_code == 413
+
+
+def test_body_limit_middleware_leaves_other_traffic_alone():
+    async def echo(request):
+        return PlainTextResponse(str(len(await request.body())))
+
+    async def socket(ws):
+        await ws.accept()
+        await ws.send_text("hi")
+        await ws.close()
+
+    app = Starlette(routes=[Route("/", echo, methods=["GET", "POST"]), WebSocketRoute("/ws", socket)])
+    app.add_middleware(BodyLimitMiddleware, limit_for=lambda path: 10)
+    with TestClient(app) as client:
+        assert client.get("/").text == "0"
+        assert client.post("/", content=b"12345").text == "5"
+        assert client.post("/", content=b"x" * 11).status_code == 413
+        assert client.post("/", content=iter([b"x" * 6, b"x" * 6])).status_code == 413
+        with client.websocket_connect("/ws") as ws:
+            assert ws.receive_text() == "hi"
+
+
+# ---- videos ------------------------------------------------------------------------------------------------------
+
+
+def upload(client, path, options=None):
+    data = {"options": json.dumps(options)} if options else {}
+    with open(path, "rb") as handle:
+        return client.post("/api/v1/videos", files={"file": (path.name, handle, "video/x-msvideo")}, data=data)
+
+
+def finished_job(client, job_id):
+    return wait_until(
+        lambda: (j := client.get(f"/api/v1/videos/{job_id}").json())["state"] not in ("queued", "running") and j
+    )
+
+
+@needs_ffmpeg
+def test_a_video_is_processed_and_the_annotated_copy_can_be_fetched(client, tmp_path):
+    path = write_video(tmp_path / "flight.avi", [thermal_frame()] * 12, fps=10.0)
+    response = upload(client, path, {"stride": 3, "min_hits": 2})
+    assert response.status_code == 202
+    queued = response.json()
+    assert queued["filename"] == "flight.avi" and queued["state"] in ("queued", "running")
+    assert queued["options"]["stride"] == 3
+
+    job = finished_job(client, queued["id"])
+    assert (job["state"], job["progress"], job["error"]) == ("done", 1.0, None)
+    result = job["result"]
+    assert (result["frames_read"], result["frames_processed"]) == (12, 4)
+    assert (result["width"], result["height"], result["modality"]) == (160, 120, "ir")
+    assert result["classes"] == [
+        {"cls": "Single Hotspot", "frames": 4, "max_at_once": 1, "unique": 1, "mean_conf": 0.9}
+    ]
+    assert result["tracks"][0]["hits"] == 4
+    assert result["annotated"] and result["warnings"] == []
+
+    video = client.get(f"/api/v1/videos/{queued['id']}/annotated")
+    assert video.status_code == 200
+    assert video.headers["content-type"] == "video/mp4"
+    assert video.content[4:8] == b"ftyp"
+
+    listed = client.get("/api/v1/videos").json()
+    assert [j["id"] for j in listed] == [queued["id"]]
+    assert listed[0]["result"] is None, "the list is the short form"
+
+    assert client.delete(f"/api/v1/videos/{queued['id']}").status_code == 204
+    assert client.get(f"/api/v1/videos/{queued['id']}").status_code == 404
+    assert client.get("/api/v1/videos").json() == []
+
+
+def test_without_ffmpeg_the_detections_still_come_back(client, tmp_path, monkeypatch):
+    monkeypatch.setattr("pvinspect.encoder.ffmpeg_path", lambda: None)
+    path = write_video(tmp_path / "flight.avi", [thermal_frame()] * 4)
+    job = finished_job(client, upload(client, path).json()["id"])
+    assert job["state"] == "done"
+    assert not job["result"]["annotated"]
+    assert "ffmpeg is not installed" in job["result"]["warnings"][0]
+    missing = client.get(f"/api/v1/videos/{job['id']}/annotated")
+    assert missing.status_code == 404
+    assert "no annotated video" in missing.json()["detail"]
+
+
+def test_a_file_that_is_not_a_video_is_refused(client, tmp_path):
+    playlist = tmp_path / "evil.mp4"
+    playlist.write_text("#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n")
+    response = upload(client, playlist)
+    assert response.status_code == 415
+    assert client.get("/api/v1/videos").json() == []
+
+
+def test_a_video_over_the_limit_is_refused_and_nothing_is_kept(make_client, tmp_path, settings):
+    client = make_client(max_video_bytes=2000)
+    path = write_video(tmp_path / "flight.avi", [thermal_frame()] * 12)
+    assert path.stat().st_size > 2000
+    assert upload(client, path).status_code == 413
+    assert client.get("/api/v1/videos").json() == []
+    jobs_dir = settings.work_dir / "jobs"
+    assert not jobs_dir.exists() or list(jobs_dir.iterdir()) == []
+
+
+def test_bad_video_options_and_unknown_detectors_are_refused(client, tmp_path):
+    path = write_video(tmp_path / "flight.avi", [thermal_frame()] * 2)
+    assert upload(client, path, {"stride": 0}).status_code == 422
+    assert upload(client, path, {"detector": "nope"}).status_code == 404
+    assert client.get("/api/v1/videos").json() == []
+
+
+def test_unknown_jobs_are_404(client):
+    for call in (client.get, client.delete):
+        assert call("/api/v1/videos/nope").status_code == 404
+    assert client.get("/api/v1/videos/nope/annotated").status_code == 404
+
+
+# ---- streams: REST -----------------------------------------------------------------------------------------------
+
+
+def test_a_push_stream_can_be_made_listed_and_stopped(client):
+    created = client.post("/api/v1/streams", json={"kind": "push", "name": "phone", "options": {"conf": 0.4}})
+    assert created.status_code == 201
+    stream = created.json()
+    assert (stream["kind"], stream["name"], stream["state"], stream["source"]) == ("push", "phone", "idle", None)
+    assert stream["options"]["conf"] == 0.4
+    assert client.get(f"/api/v1/streams/{stream['id']}").json()["id"] == stream["id"]
+    assert [s["id"] for s in client.get("/api/v1/streams").json()] == [stream["id"]]
+    assert client.delete(f"/api/v1/streams/{stream['id']}").status_code == 204
+    assert client.get(f"/api/v1/streams/{stream['id']}").status_code == 404
+    assert client.delete(f"/api/v1/streams/{stream['id']}").status_code == 404
+
+
+def test_a_pull_stream_reads_its_url_and_hides_the_credentials(make_client):
+    client = make_client([FakeSource([thermal_frame()] * 3, frame_count=0)])
+    created = client.post("/api/v1/streams", json={"kind": "pull", "url": "rtsp://pilot:secret@203.0.113.7/live"})
+    assert created.status_code == 201
+    assert created.json()["source"] == "rtsp://***@203.0.113.7/live"
+    stream = wait_until(
+        lambda: (s := client.get(f"/api/v1/streams/{created.json()['id']}").json())["state"] == "ended" and s
+    )
+    assert stream["frames_in"] == 3 and stream["frames_processed"] >= 1
+    assert stream["modality"] == "ir"
+    assert "secret" not in json.dumps(stream)
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "words"),
+    [
+        ({"kind": "pull"}, 422, "needs a url"),
+        ({"kind": "pull", "url": "   "}, 422, "needs a url"),
+        ({"kind": "push", "url": URL}, 422, "takes no url"),
+        ({"kind": "carrier-pigeon"}, 422, ""),
+        ({"kind": "pull", "url": "file:///etc/passwd"}, 422, "is not allowed"),
+        ({"kind": "pull", "url": "http://169.254.169.254/latest"}, 422, "does not open"),
+        ({"kind": "push", "options": {"detector": "nope"}}, 404, "unknown detector"),
+        ({"kind": "push", "options": {"detector": "closeup-yolov8n", "modality": "ir"}}, 422, "visible-light"),
+    ],
+)
+def test_stream_requests_that_cannot_work_are_refused(client, body, status, words):
+    response = client.post("/api/v1/streams", json=body)
+    assert response.status_code == status
+    assert words in json.dumps(response.json())
+    assert client.get("/api/v1/streams").json() == []
+
+
+def test_too_many_streams(make_client):
+    client = make_client(max_streams=1)
+    assert client.post("/api/v1/streams", json={"kind": "push"}).status_code == 201
+    refused = client.post("/api/v1/streams", json={"kind": "push"})
+    assert refused.status_code == 429
+    assert "stop one first" in refused.json()["detail"]
+
+
+# ---- streams: watching -------------------------------------------------------------------------------------------
+
+
+def gated_pull(make_client, frames=3):
+    gate = threading.Event()
+    client = make_client([FakeSource([thermal_frame()] * frames, frame_count=0, gate=gate, delay=0.02)])
+    stream_id = client.post("/api/v1/streams", json={"kind": "pull", "url": URL}).json()["id"]
+    return client, stream_id, gate
+
+
+def test_events_arrive_for_every_processed_frame_then_the_end(make_client):
+    client, stream_id, gate = gated_pull(make_client)
+    with client.websocket_connect(f"/ws/streams/{stream_id}") as ws:
+        hello = ws.receive_json()
+        assert hello["type"] == "hello" and hello["stream"]["id"] == stream_id
+        gate.set()
+        frames = []
+        while (message := ws.receive_json())["type"] == "frame":
+            frames.append(message)
+    assert message == {"type": "end", "state": "ended", "error": "the stream ended or dropped"}
+    assert [f["index"] for f in frames] == list(range(len(frames))) and frames
+    first = frames[0]
+    assert (first["modality"], first["width"], first["height"]) == ("ir", 160, 120)
+    assert first["detections"] == [
+        {"box": [10.0, 10.0, 50.0, 50.0], "cls": "Single Hotspot", "conf": 0.9, "track_id": 1}
+    ]
+    assert client.get(f"/api/v1/streams/{stream_id}").json()["viewers"] == 0
+
+
+def test_watching_a_finished_stream_says_so_at_once(make_client):
+    client, stream_id, gate = gated_pull(make_client, frames=1)
+    gate.set()
+    wait_until(lambda: client.get(f"/api/v1/streams/{stream_id}").json()["state"] == "ended")
+    with client.websocket_connect(f"/ws/streams/{stream_id}") as ws:
+        assert ws.receive_json()["type"] == "hello"
+        assert ws.receive_json()["type"] == "end"
+
+
+def test_a_viewer_that_leaves_a_silent_stream_is_forgotten(client):
+    stream_id = client.post("/api/v1/streams", json={"kind": "push"}).json()["id"]
+    with client.websocket_connect(f"/ws/streams/{stream_id}") as ws:
+        ws.receive_json()
+        assert client.get(f"/api/v1/streams/{stream_id}").json()["viewers"] == 1
+    wait_until(lambda: client.get(f"/api/v1/streams/{stream_id}").json()["viewers"] == 0)
+
+
+def test_mjpeg_carries_the_annotated_frames(make_client):
+    client, stream_id, gate = gated_pull(make_client)
+    answer = {}
+    reader = threading.Thread(target=lambda: answer.update(r=client.get(f"/api/v1/streams/{stream_id}/mjpeg")))
+    reader.start()
+    wait_until(lambda: client.get(f"/api/v1/streams/{stream_id}").json()["viewers"] == 1)
+    gate.set()
+    reader.join(10)
+    response = answer["r"]
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "multipart/x-mixed-replace; boundary=frame"
+    assert response.headers["x-accel-buffering"] == "no"
+    parts = response.content.split(b"--frame\r\n")[1:]
+    assert parts
+    for part in parts:
+        headers, _, body = part.partition(b"\r\n\r\n")
+        assert b"Content-Type: image/jpeg" in headers
+        picture = body[: int(headers.split(b"Content-Length: ")[1])]
+        assert decode_image(picture).shape == (120, 160, 3)
+
+
+@pytest.mark.parametrize("path", ["/ws/streams/nope", "/ws/streams/nope/ingest"])
+def test_websockets_to_unknown_streams_close_with_4404(client, path):
+    with client.websocket_connect(path) as ws, pytest.raises(WebSocketDisconnect) as closed:
+        ws.receive_json()
+    assert closed.value.code == 4404
+    assert client.get("/api/v1/streams/nope/mjpeg").status_code == 404
+
+
+# ---- streams: pushing --------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def push_stream(client):
+    return client.post("/api/v1/streams", json={"kind": "push"}).json()["id"]
+
+
+def test_pushed_frames_are_answered_and_reach_the_viewers(client, push_stream):
+    with (
+        client.websocket_connect(f"/ws/streams/{push_stream}") as viewer,
+        client.websocket_connect(f"/ws/streams/{push_stream}/ingest") as pusher,
+    ):
+        assert viewer.receive_json()["type"] == "hello"
+        for index in range(2):
+            pusher.send_bytes(jpeg(thermal_frame()))
+            answer = pusher.receive_json()
+            assert (answer["type"], answer["index"]) == ("frame", index)
+            assert answer["detections"][0]["cls"] == "Single Hotspot" and answer["detections"][0]["track_id"] == 1
+            assert viewer.receive_json() == answer
+        assert client.get(f"/api/v1/streams/{push_stream}").json()["state"] == "running"
+    wait_until(lambda: client.get(f"/api/v1/streams/{push_stream}").json()["state"] == "idle")
+
+
+def test_bad_pushed_messages_are_answered_with_errors_and_the_connection_stays(make_client):
+    client = make_client(max_frame_bytes=20_000)
+    stream_id = client.post("/api/v1/streams", json={"kind": "push"}).json()["id"]
+    with client.websocket_connect(f"/ws/streams/{stream_id}/ingest") as pusher:
+        pusher.send_text("hello")
+        assert "binary message" in pusher.receive_json()["detail"]
+        pusher.send_bytes(b"x" * 20_001)
+        assert "frame larger" in pusher.receive_json()["detail"]
+        pusher.send_bytes(b"not an image")
+        assert "not a supported image" in pusher.receive_json()["detail"]
+        pusher.send_bytes(jpeg(thermal_frame()))
+        assert pusher.receive_json()["type"] == "frame"
+
+
+def test_only_one_client_may_push_into_a_stream(client, push_stream):
+    with client.websocket_connect(f"/ws/streams/{push_stream}/ingest") as first:
+        with (
+            client.websocket_connect(f"/ws/streams/{push_stream}/ingest") as second,
+            pytest.raises(WebSocketDisconnect) as closed,
+        ):
+            second.receive_json()
+        assert (closed.value.code, closed.value.reason) == (4409, "another client is already sending")
+        first.send_bytes(jpeg(thermal_frame()))
+        assert first.receive_json()["type"] == "frame"
+
+
+def test_a_pull_stream_does_not_take_pushed_frames(make_client):
+    client, stream_id, gate = gated_pull(make_client)
+    with (
+        client.websocket_connect(f"/ws/streams/{stream_id}/ingest") as ws,
+        pytest.raises(WebSocketDisconnect) as closed,
+    ):
+        ws.receive_json()
+    assert closed.value.code == 4409
+    gate.set()
+
+
+def test_stopping_a_stream_ends_its_pusher_and_viewers(client, push_stream):
+    with (
+        client.websocket_connect(f"/ws/streams/{push_stream}") as viewer,
+        client.websocket_connect(f"/ws/streams/{push_stream}/ingest") as pusher,
+    ):
+        viewer.receive_json()
+        assert client.delete(f"/api/v1/streams/{push_stream}").status_code == 204
+        assert viewer.receive_json() == {"type": "end", "state": "stopped", "error": None}
+        pusher.send_bytes(jpeg(thermal_frame()))
+        assert "stopped" in pusher.receive_json()["detail"]
+        with pytest.raises(WebSocketDisconnect) as closed:
+            pusher.receive_json()
+        assert closed.value.code == 4409
+
+
+# ---- access ------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def locked(make_client):
+    return make_client(api_key="s3cret")
+
+
+def test_with_a_key_set_calls_without_it_are_refused(locked):
+    assert locked.get("/api/v1/detectors").status_code == 401
+    assert locked.get("/api/v1/detectors", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert locked.post("/api/v1/images", files=image()).status_code == 401
+    assert locked.post("/api/v1/streams", json={"kind": "push"}).status_code == 401
+
+
+def test_the_key_is_accepted_as_header_or_query(locked):
+    assert locked.get("/api/v1/detectors", headers={"X-API-Key": "s3cret"}).status_code == 200
+    assert locked.get("/api/v1/detectors?api_key=s3cret").status_code == 200
+
+
+def test_health_needs_no_key(locked):
+    assert locked.get("/healthz").status_code == 200
+
+
+def test_websockets_need_the_key_too(locked):
+    stream_id = locked.post("/api/v1/streams", json={"kind": "push"}, headers={"X-API-Key": "s3cret"}).json()["id"]
+    for path in (
+        f"/ws/streams/{stream_id}",
+        f"/ws/streams/{stream_id}/ingest",
+        f"/ws/streams/{stream_id}?api_key=wrong",
+    ):
+        with pytest.raises(WebSocketDisconnect) as refused, locked.websocket_connect(path):
+            pass
+        assert refused.value.code == 1008
+    with locked.websocket_connect(f"/ws/streams/{stream_id}?api_key=s3cret") as ws:
+        assert ws.receive_json()["type"] == "hello"
+    with locked.websocket_connect(f"/ws/streams/{stream_id}/ingest", headers={"X-API-Key": "s3cret"}) as ws:
+        ws.send_bytes(jpeg(thermal_frame()))
+        assert ws.receive_json()["type"] == "frame"
+
+
+def test_cors_is_off_unless_origins_are_configured(make_client):
+    origin = {"Origin": "http://localhost:5173"}
+    assert "access-control-allow-origin" not in make_client().get("/healthz", headers=origin).headers
+    allowed = make_client(cors_origins=["http://localhost:5173"]).get("/healthz", headers=origin)
+    assert allowed.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
+# ---- less common paths -------------------------------------------------------------------------------------------
+
+
+def test_saving_an_upload_stops_at_the_limit(tmp_path):
+    import io
+
+    from pvinspect.api.routes import _save
+    from pvinspect.errors import PayloadTooLarge
+
+    _save(io.BytesIO(b"x" * 10), tmp_path / "ok", 10)
+    assert (tmp_path / "ok").read_bytes() == b"x" * 10
+    with pytest.raises(PayloadTooLarge):
+        _save(io.BytesIO(b"x" * (3 * MIB)), tmp_path / "big", 2 * MIB)
+    assert (tmp_path / "big").stat().st_size <= 2 * MIB, "nothing past the limit is written"
+
+
+def test_a_failed_upload_leaves_no_job_behind(client, tmp_path, monkeypatch, settings):
+    def disk_full(src, dst, limit):
+        dst.write_bytes(b"partial")
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr("pvinspect.api.routes._save", disk_full)
+    path = write_video(tmp_path / "flight.avi", [thermal_frame()] * 2)
+    with pytest.raises(OSError, match="no space"):
+        upload(client, path)
+    assert client.get("/api/v1/videos").json() == []
+    assert list((settings.work_dir / "jobs").iterdir()) == []
+
+
+def test_a_viewer_may_send_messages_and_they_are_ignored(client, push_stream):
+    with (
+        client.websocket_connect(f"/ws/streams/{push_stream}") as viewer,
+        client.websocket_connect(f"/ws/streams/{push_stream}/ingest") as pusher,
+    ):
+        viewer.receive_json()
+        viewer.send_text("ping")
+        pusher.send_bytes(jpeg(thermal_frame()))
+        pusher.receive_json()
+        assert viewer.receive_json()["type"] == "frame"

@@ -1,0 +1,38 @@
+# MediaMTX: the relay drones and encoders publish to. The backend then reads from it over RTSP inside the compose
+# network (rtsp://mediamtx:8554/<path>).
+#
+#   publish (needs the credentials from .env):
+#     RTMP  rtmp://<host>:1935/drone1?user=<user>&pass=<pass>      DJI "RTMP live", OBS, ffmpeg
+#     RTSP  rtsp://<user>:<pass>@<host>:8554/drone1
+#     SRT   srt://<host>:8890?streamid=publish:drone1:<user>:<pass>
+#
+# The publish user is set through MTX_AUTHINTERNALUSERS_0_USER / _PASS in docker-compose.yml.
+
+logLevel: info
+
+rtsp: yes
+rtmp: yes
+srt: yes
+hls: no
+webrtc: no
+api: no
+metrics: no
+playback: no
+
+authMethod: internal
+authInternalUsers:
+  # 0: whoever publishes must log in (name and password come from the environment).
+  - user: drone
+    pass: change-me
+    ips: []
+    permissions:
+      - action: publish
+  # 1: reading needs no login, but only from private networks: the backend container, or a machine on the same LAN.
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    permissions:
+      - action: read
+
+paths:
+  all_others:

@@ -1,0 +1,84 @@
+[project]
+name = "pvinspect"
+version = "0.1.0"
+description = "PV inspection service: defect detection on images, videos and live streams from drones and cameras"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "anyio>=4.6",
+    "uvicorn[standard]>=0.32",
+    "python-multipart>=0.0.12",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "numpy>=2.1",
+    # Not the headless build: Ultralytics depends on opencv-python, and two OpenCV wheels in one environment overwrite each other.
+    "opencv-python>=4.10",
+    "scipy>=1.14",
+]
+
+[project.optional-dependencies]
+# The models. Left out of the default install so tests and CI stay small: the test suite injects a fake model.
+inference = [
+    "ultralytics>=8.4,<9",
+    "torch>=2.6",
+    "torchvision>=0.21",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "httpx2>=1.0",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pvinspect"]
+
+# CPU-only PyTorch on Linux (the container image): the default Linux wheel carries several GB of CUDA libraries.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+
+[tool.coverage.run]
+source = ["pvinspect"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "S", "ASYNC"]
+ignore = [
+    "S101",  # assert is how pytest works
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = [
+    "S",
+    "ASYNC109",  # test helpers take a plain timeout
+    "ASYNC110",  # tests poll for a state the code under test has no event for
+]

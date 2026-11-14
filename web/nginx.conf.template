@@ -1,0 +1,56 @@
+# Only ${BACKEND_URL} and ${MAX_UPLOAD} are filled in at start; every other $name is nginx's own.
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# The request line without its query string: an API key passed as ?api_key= must not end up in the log.
+log_format noquery '$remote_addr [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent';
+
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+    access_log /dev/stdout noquery;
+
+    # A little above the backend's own PV_MAX_VIDEO_BYTES, so the backend's clearer answer is the one users see.
+    client_max_body_size ${MAX_UPLOAD};
+
+    # Set here only: an add_header inside a location would drop all of these for that location.
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Content-Security-Policy "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'self'" always;
+
+    location /api/ {
+        proxy_pass ${BACKEND_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;          # MJPEG streams must pass frame by frame
+        proxy_request_buffering off;  # uploads go straight through; the backend enforces its own limits
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+
+    location /ws/ {
+        proxy_pass ${BACKEND_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+
+    location /assets/ {
+        expires 1y;  # file names carry a content hash
+    }
+
+    location / {
+        expires -1;
+        try_files $uri /index.html;
+    }
+}

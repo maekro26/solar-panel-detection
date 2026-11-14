@@ -1,0 +1,45 @@
+# The whole system on one machine:
+#
+#   scripts/sync_weights.sh ../yolo_ir     # once: copy the trained weights into ./weights
+#   cp .env.example .env                   # then edit: at least MTX_PUBLISH_PASS
+#   docker compose up --build              # web page on http://localhost:8080
+#
+# To run the images CI pushed instead of building: set PV_IMAGE (and PV_TAG) in .env, `docker login`, then
+# `docker compose pull && docker compose up --no-build`.
+
+services:
+  backend:
+    image: ${PV_IMAGE:-pv-inspect}:backend-${PV_TAG:-latest}
+    build: ./backend
+    environment:
+      PV_API_KEY: ${PV_API_KEY:-}
+      PV_DEVICE: ${PV_DEVICE:-cpu}
+    volumes:
+      - ${PV_WEIGHTS:-./weights}:/weights:ro
+      - work:/work
+    restart: unless-stopped
+
+  web:
+    image: ${PV_IMAGE:-pv-inspect}:web-${PV_TAG:-latest}
+    build: ./web
+    ports:
+      - "${PV_PORT:-8080}:8080"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  mediamtx:
+    image: bluenviron/mediamtx:1.21.3
+    environment:
+      MTX_AUTHINTERNALUSERS_0_USER: ${MTX_PUBLISH_USER:?set MTX_PUBLISH_USER in .env}
+      MTX_AUTHINTERNALUSERS_0_PASS: ${MTX_PUBLISH_PASS:?set MTX_PUBLISH_PASS in .env}
+    volumes:
+      - ./deploy/mediamtx.yml:/mediamtx.yml:ro
+    ports:
+      - "1935:1935" # RTMP
+      - "8554:8554" # RTSP
+      - "8890:8890/udp" # SRT
+    restart: unless-stopped
+
+volumes:
+  work:
