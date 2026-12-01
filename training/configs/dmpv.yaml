@@ -1,0 +1,9 @@
+# The DM-PV dataset as laid out next to the experiment repository (yolo_ir). Paths are relative to this file.
+# Copy this file and change the paths to train on your own data; the README says what each entry means.
+name: dmpv
+classes: ../../../DM-PV-dataset/classes.txt     # one class name per line
+rgb: ../../../DM-PV-dataset/images_vis          # <id>.jpg, visible light
+ir: ../../../DM-PV-prepared/images_ir_aligned   # <id>.jpg, thermal, warped into the RGB frame
+labels: ../../../DM-PV-prepared/labels_aligned  # <id>.txt, YOLO format; one box fits both images
+splits: ../../../DM-PV-prepared/splits          # train.txt, val.txt, test.txt: one id per line
+ext: .jpg

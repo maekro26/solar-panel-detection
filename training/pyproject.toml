@@ -1,0 +1,85 @@
+[project]
+name = "pvtrain"
+version = "0.1.0"
+description = "Train PV defect detectors: single-stream IR or RGB YOLO, and dual-branch IR+RGB fusion networks"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    # Exact version: the 6-channel loader and the dual-branch builder depend on Ultralytics internals.
+    "ultralytics==8.4.184",
+    "pyyaml>=6",
+    "pillow>=10",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+# Pick ONE of these on Linux or Windows to get the right PyTorch build. macOS needs neither: the default wheel has MPS.
+cpu = ["torch>=2.6", "torchvision>=0.21"]
+cu128 = ["torch>=2.6", "torchvision>=0.21"] # CUDA 12.8: what RTX 50-series cards need; older builds install but do not run
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+pvtrain = "pvtrain.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pvtrain"]
+
+[tool.uv]
+conflicts = [[{ extra = "cpu" }, { extra = "cu128" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu128", extra = "cu128" },
+]
+torchvision = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu128", extra = "cu128" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
+
+[tool.coverage.run]
+source = ["pvtrain"]
+omit = ["*/__main__.py"]  # run as a subprocess by a test, which coverage does not follow
+branch = true
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "S"]
+ignore = [
+    "S101", # assert is how pytest works
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
