@@ -1,6 +1,6 @@
 // Pieces every tab uses: the detection options, the box overlay and the detection table.
 import type { ReactNode } from "react";
-import type { Detection, DetectorInfo, ModalityChoice, Options } from "../api";
+import type { ClassSummary, Detection, DetectorInfo, ModalityChoice, Options } from "../api";
 
 const PALETTE = ["#e63946", "#ff9f1c", "#a855f7", "#22c55e", "#3b82f6", "#eab308", "#14b8a6", "#ec4899"];
 
@@ -147,6 +147,37 @@ export function DetectionTable({ detections }: { detections: Detection[] }) {
             <td>{d.conf.toFixed(2)}</td>
             <td>{d.track_id ?? ""}</td>
             <td>{d.box.map((v) => Math.round(v)).join(", ")}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+/** What a video showed, class by class. */
+export function ClassTable({ classes, processed }: { classes: ClassSummary[]; processed: number }) {
+  if (classes.length === 0) return <p className="muted">No defects detected.</p>;
+  return (
+    <table>
+      <thead>
+        <tr>
+          <th>Defect type</th>
+          <th>Frames with it</th>
+          <th>Max at once</th>
+          <th>Unique (approx.)</th>
+          <th>Mean confidence</th>
+        </tr>
+      </thead>
+      <tbody>
+        {classes.map((c) => (
+          <tr key={c.cls}>
+            <td>{c.cls}</td>
+            <td>
+              {c.frames} / {processed}
+            </td>
+            <td>{c.max_at_once}</td>
+            <td>{c.unique}</td>
+            <td>{c.mean_conf.toFixed(2)}</td>
           </tr>
         ))}
       </tbody>

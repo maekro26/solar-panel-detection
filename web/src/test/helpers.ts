@@ -16,7 +16,7 @@ export const HOTSPOT: Detection = { box: [10, 20, 50, 80], cls: "Single Hotspot"
 export const DROPPING: Detection = { box: [60, 60, 100, 100], cls: "Bird Droppings", conf: 0.95, track_id: null };
 
 export function frameEvent(index: number, detections: Detection[] = [HOTSPOT]): FrameEvent {
-  return { type: "frame", index, ts: 1_700_000_000 + index, modality: "ir", width: 160, height: 120, detections };
+  return { type: "frame", index, ts: 1_700_000_000 + index, time_s: null, duration_s: null, modality: "ir", width: 160, height: 120, detections };
 }
 
 export function json(body: unknown, status = 200): Response {

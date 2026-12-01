@@ -100,6 +100,20 @@ export interface VideoResult {
   warnings: string[];
 }
 
+/** Totals of a video that was played live, over the frames that were detected. */
+export interface PlayedSummary {
+  fps: number;
+  played_s: number;
+  duration_s: number | null;
+  frames_read: number;
+  frames_processed: number;
+  behind_s: number; // how far playback fell behind real time at worst
+  modality: Modality | null;
+  recoloured: boolean;
+  classes: ClassSummary[];
+  tracks: TrackSummary[];
+}
+
 export type JobState = "queued" | "running" | "done" | "failed" | "cancelled";
 
 export interface JobInfo {
@@ -115,7 +129,7 @@ export type StreamState = "starting" | "running" | "reconnecting" | "idle" | "en
 
 export interface StreamInfo {
   id: string;
-  kind: "pull" | "push";
+  kind: "pull" | "push" | "file";
   name: string;
   source: string | null;
   state: StreamState;
@@ -123,12 +137,15 @@ export interface StreamInfo {
   frames_in: number;
   frames_processed: number;
   last_error: string | null;
+  duration_s: number | null; // of a video, once it is open
 }
 
 export interface FrameEvent {
   type: "frame";
   index: number;
   ts: number;
+  time_s: number | null; // position in a video, and its length
+  duration_s: number | null;
   modality: Modality;
   width: number;
   height: number;
@@ -138,7 +155,7 @@ export interface FrameEvent {
 export type StreamEvent =
   | { type: "hello"; stream: StreamInfo }
   | FrameEvent
-  | { type: "end"; state: StreamState; error: string | null }
+  | { type: "end"; state: StreamState; error: string | null; summary: PlayedSummary | null }
   | { type: "error"; detail: string };
 
 export const DEFAULT_OPTIONS: Options = { detector: "dmpv-yolov8n", modality: "auto", conf: 0.25, iou: 0.7, show_all: false };
@@ -242,6 +259,8 @@ export const api = {
 
   submitVideo: (file: File, options: VideoOptions) =>
     request<JobInfo>("/api/v1/videos", { method: "POST", body: upload(file, file.name, options) }),
+  playVideo: (file: File, options: Options & { min_hits: number }) =>
+    request<StreamInfo>("/api/v1/streams/file", { method: "POST", body: upload(file, file.name, options) }),
   job: (id: string) => request<JobInfo>(`/api/v1/videos/${id}`),
   deleteJob: (id: string) => request<void>(`/api/v1/videos/${id}`, { method: "DELETE" }),
   annotatedUrl: (id: string) => withKey(`/api/v1/videos/${id}/annotated`),

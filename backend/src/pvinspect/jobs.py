@@ -22,6 +22,7 @@ from .errors import CapacityExceeded, EncoderError, InvalidMedia, NotFound, PVEr
 from .imaging import Modality, draw_boxes, fit_within
 from .pipeline import FramePipeline, PipelineOptions, caption
 from .sources import FrameSource, OpenCVSource
+from .summary import ClassCounter, ClassSummary, TrackSummary, track_summaries
 from .tracking import Tracker
 
 logger = logging.getLogger(__name__)
@@ -31,23 +32,6 @@ class VideoOptions(PipelineOptions):
     stride: int = Field(2, ge=1, le=30)  # detect on every Nth frame; the frames between reuse the last boxes
     max_seconds: float = Field(30.0, gt=0)  # process at most this much of the video
     min_hits: int = Field(3, ge=1, le=30)  # count a defect only if it was seen in this many processed frames
-
-
-class ClassSummary(BaseModel):
-    cls: str
-    frames: int  # processed frames that show it
-    max_at_once: int
-    unique: int  # tracks with at least min_hits sightings; approximate
-    mean_conf: float
-
-
-class TrackSummary(BaseModel):
-    id: int
-    cls: str
-    first_s: float
-    last_s: float
-    hits: int
-    max_conf: float
 
 
 class FrameDetections(BaseModel):
@@ -126,6 +110,7 @@ def process_video(
     encoder: Encoder | None = None
     warnings: list[str] = []
     frames: list[FrameDetections] = []
+    counter = ClassCounter()
     shown: list[Detection] = []
     read, size, source_size, annotated = 0, (0, 0), (0, 0), False
     try:
@@ -147,6 +132,7 @@ def process_video(
             result = pipeline.process(frame, i, detect=detect)
             if detect:
                 shown = result.detections
+                counter.add(shown)
                 frames.append(FrameDetections(index=i, time_s=round(i / fps, 3), detections=shown))
             if encoder is not None:
                 try:
@@ -169,31 +155,6 @@ def process_video(
     if not annotated:
         out_path.unlink(missing_ok=True)
 
-    counted = [t for t in tracker.tracks if t.hits >= options.min_hits]
-    classes = []
-    for name in sorted({d.cls for f in frames for d in f.detections}):
-        per_frame = [sum(d.cls == name for d in f.detections) for f in frames]
-        confs = [d.conf for f in frames for d in f.detections if d.cls == name]
-        classes.append(
-            ClassSummary(
-                cls=name,
-                frames=sum(n > 0 for n in per_frame),
-                max_at_once=max(per_frame),
-                unique=sum(t.cls == name for t in counted),
-                mean_conf=round(sum(confs) / len(confs), 3),
-            )
-        )
-    tracks = [
-        TrackSummary(
-            id=t.id,
-            cls=t.cls,
-            first_s=round(t.first / fps, 2),
-            last_s=round(t.last / fps, 2),
-            hits=t.hits,
-            max_conf=round(max(t.confs), 3),
-        )
-        for t in sorted(counted, key=lambda t: t.first)
-    ]
     assert pipeline.modality is not None and pipeline.recoloured is not None  # set by the first processed frame
     return VideoResult(
         width=size[0],
@@ -206,8 +167,8 @@ def process_video(
         frames_read=read,
         frames_processed=len(frames),
         duration_s=round(read / fps, 3),
-        classes=classes,
-        tracks=tracks,
+        classes=counter.classes(tracker, options.min_hits),
+        tracks=track_summaries(tracker, options.min_hits, fps),
         frames=frames,
         annotated=annotated,
         warnings=warnings,

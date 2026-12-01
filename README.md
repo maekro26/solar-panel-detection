@@ -12,7 +12,8 @@ browser ── web (nginx + React) ──/api,/ws──> backend (FastAPI + Ultr
 |---|---|---|
 | Image | upload | `POST /api/v1/images` (`?render=true` answers with the annotated JPEG) |
 | Thermal + visible pair | upload both; the thermal one is aligned to the visible one first (`{"align":"off"}` for a registered pair). Without `ir`, only faults visible in the colour photo are looked for | `POST /api/v1/pairs` with files `rgb` and, optionally, `ir` (`?render=ir` or `rgb` answers with that picture annotated) |
-| Video file | upload, processed in the background | `POST /api/v1/videos`, then `GET /api/v1/videos/{id}` and `/annotated` |
+| Video file, played live | upload, then watched like a stream at the video's own speed; totals at the end | `POST /api/v1/streams/file`, then as for watching a stream |
+| Video file, annotated copy | upload, processed in the background | `POST /api/v1/videos`, then `GET /api/v1/videos/{id}` and `/annotated` |
 | Live stream, pulled | the server opens an `rtsp://`, `rtmp://`, `srt://` or `http(s)://` URL | `POST /api/v1/streams {"kind":"pull","url":...}` |
 | Live stream, pushed | a client sends JPEG frames over a WebSocket | `POST /api/v1/streams {"kind":"push"}`, then `/ws/streams/{id}/ingest` |
 | Watching a stream | annotated MJPEG, detections as events | `GET /api/v1/streams/{id}/mjpeg`, `/ws/streams/{id}` |
@@ -79,8 +80,9 @@ first to be sure.
 ## Settings (backend, `PV_*` environment variables)
 
 `PV_WEIGHTS_DIR`, `PV_DEVICE` (`auto`, `cpu`, `cuda`, `mps`), `PV_API_KEY`, `PV_MAX_IMAGE_BYTES`, `PV_MAX_VIDEO_BYTES`,
-`PV_MAX_STREAMS`, `PV_STREAM_SCHEMES`, `PV_STREAM_ALLOWED_HOSTS`, `PV_STREAM_ALLOW_PRIVATE`, `PV_STREAM_MAX_FPS`; the
-full list with defaults is `backend/src/pvinspect/config.py`.
+`PV_MAX_STREAMS`, `PV_STREAM_SCHEMES`, `PV_STREAM_ALLOWED_HOSTS`, `PV_STREAM_ALLOW_PRIVATE`, `PV_STREAM_MAX_FPS`,
+`PV_VIDEO_MAX_FPS` (detections per second of a video played live, 25); the full list with defaults is
+`backend/src/pvinspect/config.py`.
 
 Security notes: uploads are checked by file signature before a decoder sees them; stream URLs are limited to the
 listed schemes, never link-local addresses, and FFmpeg may not open local files for them; set

@@ -15,6 +15,7 @@ const STREAM: StreamInfo = {
   frames_in: 0,
   frames_processed: 0,
   last_error: null,
+  duration_s: null,
 };
 
 const server = () => mockFetch(({ method }: Call) => (method === "DELETE" ? json(null, 204) : json(STREAM, 201)));

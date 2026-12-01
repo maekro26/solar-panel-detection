@@ -22,7 +22,7 @@ describe("App", () => {
     await user.selectOptions(screen.getByLabelText("Input type"), "ir");
 
     await user.click(screen.getByRole("tab", { name: "Video" }));
-    expect(screen.getByRole("button", { name: "Process video" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Play with detection" })).toBeInTheDocument();
     expect(screen.getByLabelText("Input type")).toHaveValue("ir");
 
     await user.click(screen.getByRole("tab", { name: "Live stream" }));

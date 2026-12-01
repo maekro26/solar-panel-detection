@@ -755,7 +755,7 @@ def test_events_arrive_for_every_processed_frame_then_the_end(make_client):
         frames = []
         while (message := ws.receive_json())["type"] == "frame":
             frames.append(message)
-    assert message == {"type": "end", "state": "ended", "error": "the stream ended or dropped"}
+    assert message == {"type": "end", "state": "ended", "error": "the stream ended or dropped", "summary": None}
     assert [f["index"] for f in frames] == list(range(len(frames))) and frames
     first = frames[0]
     assert (first["modality"], first["width"], first["height"]) == ("ir", 160, 120)
@@ -879,7 +879,7 @@ def test_stopping_a_stream_ends_its_pusher_and_viewers(client, push_stream):
     ):
         viewer.receive_json()
         assert client.delete(f"/api/v1/streams/{push_stream}").status_code == 204
-        assert viewer.receive_json() == {"type": "end", "state": "stopped", "error": None}
+        assert viewer.receive_json() == {"type": "end", "state": "stopped", "error": None, "summary": None}
         pusher.send_bytes(jpeg(thermal_frame()))
         assert "stopped" in pusher.receive_json()["detail"]
         with pytest.raises(WebSocketDisconnect) as closed:

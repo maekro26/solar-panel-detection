@@ -24,7 +24,7 @@ from ..pipeline import (
     process_pair,
     process_visible_only,
 )
-from ..streams import StreamInfo
+from ..streams import FileOptions, StreamInfo
 from .deps import Services, Svc, require_api_key
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_api_key)])
@@ -210,17 +210,22 @@ def _save(src: BinaryIO, dst: Path, limit: int) -> None:
             out.write(chunk)
 
 
+async def _check_video(services: Services, file: UploadFile) -> int:
+    """The size limit, if this is a video within it."""
+    limit = services.settings.max_video_bytes
+    if file.size is not None and file.size > limit:
+        raise PayloadTooLarge(f"the video is larger than {limit >> 20} MiB")
+    if not looks_like_video(await file.read(SNIFF_BYTES)):
+        raise InvalidMedia("not a supported video (MP4/MOV, MKV/WebM, AVI or MPEG)")
+    await file.seek(0)
+    return limit
+
+
 @router.post("/videos", status_code=status.HTTP_202_ACCEPTED)
 async def submit_video(services: Svc, file: UploadFile, options: OptionsJson = "{}") -> JobInfo:
     """Queue a video. Poll GET /videos/{id} until `state` is done, then fetch /videos/{id}/annotated."""
     opts = _parse(VideoOptions, options)
-    limit = services.settings.max_video_bytes
-    if file.size is not None and file.size > limit:
-        raise PayloadTooLarge(f"the video is larger than {limit >> 20} MiB")
-    head = await file.read(SNIFF_BYTES)
-    if not looks_like_video(head):
-        raise InvalidMedia("not a supported video (MP4/MOV, MKV/WebM, AVI or MPEG)")
-    await file.seek(0)
+    limit = await _check_video(services, file)
     job = services.jobs.create(file.filename or "video", opts)
     try:
         await run_in_threadpool(_save, file.file, job.input_path, limit)
@@ -278,6 +283,22 @@ async def create_stream(services: Svc, body: StreamCreate) -> StreamInfo:
         assert body.url is not None
         return services.streams.create_pull(body.url, body.options, body.name).info()
     return services.streams.create_push(body.options, body.name).info()
+
+
+@router.post("/streams/file", status_code=status.HTTP_201_CREATED)
+async def play_video(services: Svc, file: UploadFile, options: OptionsJson = "{}") -> StreamInfo:
+    """Play an uploaded video at its own speed, as a live stream: watch it at `/mjpeg` and on its WebSocket. It starts
+    when somebody watches, and the WebSocket's last event (or GET on the stream) has the totals."""
+    opts = _parse(FileOptions, options)
+    limit = await _check_video(services, file)
+    session = services.streams.create_file(opts, file.filename)
+    try:
+        await run_in_threadpool(_save, file.file, session.input_path, limit)
+    except BaseException:
+        await services.streams.stop(session.id)
+        raise
+    session.start()
+    return session.info()
 
 
 @router.get("/streams")

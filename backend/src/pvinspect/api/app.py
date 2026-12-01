@@ -50,7 +50,7 @@ def create_app(
             return settings.max_image_bytes + MIB
         if path == "/api/v1/pairs":
             return 2 * settings.max_image_bytes + MIB
-        if path == "/api/v1/videos":
+        if path in ("/api/v1/videos", "/api/v1/streams/file"):
             return settings.max_video_bytes + MIB
         return MIB
 
