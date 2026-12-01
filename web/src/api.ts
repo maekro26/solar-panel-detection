@@ -47,14 +47,16 @@ export interface ImageResult {
 }
 
 export interface PairResult {
+  mode: "pair" | "visible_only"; // visible_only: there was no thermal picture
   width: number;
   height: number;
   recoloured: boolean;
   detector: string;
   detections: Detection[];
   counts: Record<string, number>;
+  not_checked: string[]; // classes nothing can be said about
   warnings: string[];
-  alignment: PairAlignment;
+  alignment: PairAlignment | null;
 }
 
 export interface PairAlignment {
@@ -230,9 +232,9 @@ export const api = {
   detectImage: (file: File, options: Options) =>
     request<ImageResult>("/api/v1/images", { method: "POST", body: upload(file, file.name, options) }),
 
-  detectPair: (ir: File, rgb: File, { detector, conf, iou, align }: PairOptions) => {
+  detectPair: (ir: File | null, rgb: File, { detector, conf, iou, align }: PairOptions) => {
     const form = new FormData();
-    form.append("ir", ir, ir.name);
+    if (ir) form.append("ir", ir, ir.name);
     form.append("rgb", rgb, rgb.name);
     form.append("options", JSON.stringify({ detector, conf, iou, align }));
     return request<PairResult>("/api/v1/pairs", { method: "POST", body: form });

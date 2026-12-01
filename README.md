@@ -11,7 +11,7 @@ browser ── web (nginx + React) ──/api,/ws──> backend (FastAPI + Ultr
 | Input | How | Endpoint |
 |---|---|---|
 | Image | upload | `POST /api/v1/images` (`?render=true` answers with the annotated JPEG) |
-| Thermal + visible pair | upload both; the thermal one is aligned to the visible one first (`{"align":"off"}` for a registered pair) | `POST /api/v1/pairs` with files `ir` and `rgb` (`?render=ir` or `rgb` answers with that picture annotated) |
+| Thermal + visible pair | upload both; the thermal one is aligned to the visible one first (`{"align":"off"}` for a registered pair). Without `ir`, only faults visible in the colour photo are looked for | `POST /api/v1/pairs` with files `rgb` and, optionally, `ir` (`?render=ir` or `rgb` answers with that picture annotated) |
 | Video file | upload, processed in the background | `POST /api/v1/videos`, then `GET /api/v1/videos/{id}` and `/annotated` |
 | Live stream, pulled | the server opens an `rtsp://`, `rtmp://`, `srt://` or `http(s)://` URL | `POST /api/v1/streams {"kind":"pull","url":...}` |
 | Live stream, pushed | a client sends JPEG frames over a WebSocket | `POST /api/v1/streams {"kind":"push"}`, then `/ws/streams/{id}/ingest` |
@@ -89,7 +89,9 @@ it.
 
 ## Not here yet
 
-Pairs are still images only (no video or stream). Alignment works from the pictures' edges and an affine model, with
+Pairs are still images only (no video or stream). A thermal image computed from the visible one (a recoloured photo)
+is refused: it holds no temperatures, and the models report bright paint as hotspots. The check catches recolouring,
+not every trick, and also refuses camera images with visible edges mixed in (MSX). Alignment works from the pictures' edges and an affine model, with
 no camera calibration: lens distortion is not corrected, the thermal view must cover at least a third of the visible
 one's width near its centre, and it has been measured on DM-PV only (see `backend/src/pvinspect/alignment.py`).
 The review-and-relabel tool and the whole-photo panel classifier of the `yolo_ir` Gradio app are not ported. The

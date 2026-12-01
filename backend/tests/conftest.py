@@ -85,25 +85,38 @@ def visible_frame(w: int = 160, h: int = 120) -> np.ndarray:
     return frame
 
 
-def scene(w: int = 640, h: int = 480, seed: int = 0) -> np.ndarray:
-    """An irregular gray scene (tables of different sizes, roads): something that fits itself in one place only."""
-    rng = np.random.default_rng(seed)
+def scene(w: int = 640, h: int = 480, seed: int = 0, tones: int = 0) -> np.ndarray:
+    """An irregular gray scene (tables of different sizes, roads): something that fits itself in one place only.
+    `tones` changes how bright each thing is, not where it is."""
+    where, how = np.random.default_rng(seed), np.random.default_rng([seed, tones])
     gray = np.full((h, w), 90, np.uint8)
     for _ in range(40):
-        x, y = int(rng.integers(0, w)), int(rng.integers(0, h))
-        bw, bh = int(rng.integers(w // 30, w // 6)), int(rng.integers(h // 30, h // 6))
-        cv2.rectangle(gray, (x, y), (x + bw, y + bh), int(rng.integers(20, 235)), -1)
+        x, y = int(where.integers(0, w)), int(where.integers(0, h))
+        bw, bh = int(where.integers(w // 30, w // 6)), int(where.integers(h // 30, h // 6))
+        cv2.rectangle(gray, (x, y), (x + bw, y + bh), int(how.integers(20, 235)), -1)
     return gray
 
 
+def heat(w: int = 640, h: int = 480, seed: int = 0) -> np.ndarray:
+    """The same scene by temperature: the same things in the same places, as warm as they happen to be."""
+    return scene(w, h, seed, tones=1)
+
+
 def as_visible(gray: np.ndarray) -> np.ndarray:
-    """A bluish-green picture of the scene."""
+    """A bluish-green picture of the scene, with fine detail (grass, cell lines) that heat does not show."""
+    h, w = gray.shape
+    grain = np.random.default_rng(7).integers(-25, 26, (h, w))
+    grain[::6] += 30
+    grain[:, ::6] += 30
+    gray = np.clip(gray.astype(int) + grain, 0, 255).astype(np.uint8)
     return cv2.merge([gray, cv2.add(gray // 2, 60), gray // 3])
 
 
 def as_thermal(gray: np.ndarray) -> np.ndarray:
-    """The scene as a false-colour thermal picture with the brightness turned round, as hot dark modules would."""
-    return cv2.applyColorMap((200 - (gray.astype(np.float32) * 0.6)).astype(np.uint8), cv2.COLORMAP_INFERNO)
+    """A false-colour thermal picture: soft, with its own noise."""
+    noise = np.random.default_rng(8).normal(0, 2, gray.shape)
+    soft = cv2.GaussianBlur(gray, (0, 0), 1.5) * 0.6 + 60 + noise
+    return cv2.applyColorMap(np.clip(soft, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
 
 
 def thermal_view(gray: np.ndarray, matrix: np.ndarray, size: tuple[int, int]) -> np.ndarray:

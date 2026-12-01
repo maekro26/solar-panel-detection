@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 
 from pvinspect import alignment
-from pvinspect.alignment import align, corners, transform
+from pvinspect.alignment import align, corners, made_from_visible, transform
 
-from .conftest import as_thermal, as_visible, scene, thermal_view
+from .conftest import as_thermal, as_visible, gray_frame, heat, scene, thermal_frame, thermal_view
 
 
 def error(found, true, size):
@@ -32,24 +32,24 @@ def placement(scale, x, y, degrees=0.0):
     ],
 )
 def test_the_placement_is_found(scale, x, y, degrees, size):
-    gray, true = scene(), placement(scale, x, y, degrees)
-    found = align(thermal_view(gray, true, size), as_visible(gray))
+    true = placement(scale, x, y, degrees)
+    found = align(thermal_view(heat(), true, size), as_visible(scene()))
     assert found is not None
     assert error(found, true, size) < 5
     assert found.sure and 0.3 < found.score <= 1
 
 
 def test_brightness_does_not_matter_and_neither_does_gray_or_colour():
-    gray, true = scene(), placement(1.5, 100, 70)
-    cold = cv2.warpAffine(gray, true, (300, 220), flags=cv2.INTER_AREA | cv2.WARP_INVERSE_MAP)
+    true = placement(1.5, 100, 70)
+    cold = cv2.warpAffine(heat(), true, (300, 220), flags=cv2.INTER_AREA | cv2.WARP_INVERSE_MAP)
     for thermal in (cold, 255 - cold):
-        found = align(cv2.cvtColor(thermal, cv2.COLOR_GRAY2BGR), as_visible(gray))
+        found = align(cv2.cvtColor(thermal, cv2.COLOR_GRAY2BGR), as_visible(scene()))
         assert found is not None and error(found, true, (300, 220)) < 5
 
 
 def test_different_scenes_are_refused():
     for seed in range(1, 6):
-        assert align(as_thermal(scene(seed=seed)), as_visible(scene(seed=seed + 100))) is None
+        assert align(as_thermal(heat(seed=seed)), as_visible(scene(seed=seed + 100))) is None
 
 
 def test_identical_modules_everywhere_are_refused_because_the_next_one_fits_as_well():
@@ -62,24 +62,23 @@ def test_identical_modules_everywhere_are_refused_because_the_next_one_fits_as_w
 
 @pytest.mark.parametrize("side", ["thermal", "visible", "both"])
 def test_pictures_without_structure_are_refused(side):
-    flat, gray = np.full((480, 640), 120, np.uint8), scene()
-    thermal = as_thermal(flat if side != "visible" else gray)
-    visible = as_visible(flat if side != "thermal" else gray)
+    flat = np.full((480, 640, 3), 120, np.uint8)
+    thermal = as_thermal(heat()) if side == "visible" else flat
+    visible = as_visible(scene()) if side == "thermal" else flat
     assert align(thermal, visible) is None
 
 
 def test_tiny_pictures_are_refused():
-    gray = scene()
-    assert align(cv2.resize(as_thermal(gray), (60, 45)), as_visible(gray)) is None
+    assert align(cv2.resize(as_thermal(heat()), (60, 45)), as_visible(scene())) is None
 
 
 def test_a_thermal_view_much_smaller_than_supported_is_refused():
-    gray, true = scene(), placement(0.5, 250, 180)  # covers 12 % of the width
-    assert align(thermal_view(gray, true, (160, 120)), as_visible(gray)) is None
+    true = placement(0.5, 250, 180)  # covers 12 % of the width
+    assert align(thermal_view(heat(), true, (160, 120)), as_visible(scene())) is None
 
 
 def test_a_thermal_picture_far_too_tall_for_the_visible_one_is_refused():
-    assert align(as_thermal(scene(100, 900)), as_visible(scene())) is None
+    assert align(as_thermal(heat(100, 900)), as_visible(scene())) is None
 
 
 @pytest.mark.parametrize(
@@ -100,11 +99,63 @@ def test_nothing_is_returned_when_no_candidate_can_be_refined(monkeypatch):
         raise cv2.error("no convergence")
 
     monkeypatch.setattr(cv2, "findTransformECC", diverges)
-    gray = scene()
-    assert align(as_thermal(gray), as_visible(gray)) is None
+    assert align(as_thermal(heat()), as_visible(scene())) is None
 
 
 def test_a_degenerate_refinement_is_dropped(monkeypatch):
     monkeypatch.setattr(cv2, "findTransformECC", lambda *_: (0.9, np.zeros((2, 3), np.float32)))
-    gray = scene()
-    assert align(as_thermal(gray), as_visible(gray)) is None
+    assert align(as_thermal(heat()), as_visible(scene())) is None
+
+
+# ---- thermal pictures that are none ------------------------------------------------------------------------------
+
+HERE = np.eye(2, 3)
+
+
+def inferno(gray):
+    return cv2.applyColorMap(gray, cv2.COLORMAP_INFERNO)
+
+
+def gray_of(bgr):
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+
+@pytest.mark.parametrize(
+    "fake",
+    [
+        lambda photo: photo,
+        lambda photo: cv2.cvtColor(gray_of(photo), cv2.COLOR_GRAY2BGR),
+        lambda photo: inferno(gray_of(photo)),
+        lambda photo: inferno(255 - gray_of(photo)),
+        lambda photo: inferno(photo[..., 2]),
+        lambda photo: inferno(cv2.createCLAHE(3, (8, 8)).apply(gray_of(photo))),
+        lambda photo: inferno(cv2.GaussianBlur(gray_of(photo), (0, 0), 1.5)),
+        lambda photo: cv2.imdecode(cv2.imencode(".jpg", inferno(gray_of(photo)), [1, 30])[1], 1),
+    ],
+    ids=["same photo", "gray", "colour map", "inverted", "red channel", "contrast", "blurred", "recompressed"],
+)
+def test_a_recoloured_photo_is_recognised(fake):
+    photo = as_visible(scene())
+    assert made_from_visible(fake(photo), photo, HERE)
+
+
+def test_a_recoloured_cut_out_is_recognised_where_it_lies():
+    photo, true = as_visible(scene()), placement(1.5, 100, 70)
+    cut = cv2.warpAffine(photo, true, (300, 220), flags=cv2.INTER_AREA | cv2.WARP_INVERSE_MAP)
+    assert made_from_visible(inferno(gray_of(cut)), photo, true)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_thermal_picture_of_the_same_scene_is_not_taken_for_a_copy(seed):
+    photo = as_visible(scene(seed=seed))
+    assert not made_from_visible(as_thermal(heat(seed=seed)), photo, HERE)
+    view = placement(1.5, 100, 70)
+    assert not made_from_visible(thermal_view(heat(seed=seed), view, (300, 220)), photo, view)
+
+
+def test_nothing_is_claimed_without_evidence():
+    photo = as_visible(scene())
+    assert not made_from_visible(inferno(gray_of(photo)), photo, placement(1.0, 630, 470)), "no shared area to speak of"
+    flat = np.full((480, 640, 3), 120, np.uint8)
+    assert not made_from_visible(flat, flat, HERE), "two blank pictures agree about nothing"
+    assert not made_from_visible(thermal_frame(), gray_frame()[::-1], HERE)

@@ -27,6 +27,9 @@ SURE_MARGIN = 0.05  # below: used, with a warning
 MAX_ANISOTROPY, MAX_ROTATION = 1.05, 4.0  # what two cameras side by side can plausibly differ by
 REGISTERED_WITHIN = 0.01  # of the visible width: a pair this close to lying exactly on top counts as registered
 MIN_SIDE = 64
+# A thermal picture of its own shares some edges with the visible one, but not its fine detail. On 721 real DM-PV pairs
+# the two figures below stay under 0.49 and 0.44; recoloured photos reach 0.6 to 0.9.
+COPIED_EDGES, COPIED_DETAIL = 0.6, 0.53
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,34 @@ def align(ir: np.ndarray, rgb: np.ndarray) -> Alignment | None:
     if score < MIN_SCORE or margin < MIN_MARGIN or not _plausible(matrix):
         return None
     return Alignment(matrix, round(float(score), 3), round(float(margin), 3))
+
+
+def made_from_visible(ir: np.ndarray, rgb: np.ndarray, matrix: np.ndarray) -> bool:
+    """Whether the thermal image looks computed from the visible one (a colour map put on a photo), given where it lies.
+
+    Such a picture holds no temperatures, and the models read bright paint as heat. Catches recolouring, inversion,
+    contrast changes, blur and recompression; not every possible trick. Thermal images with visible edges mixed in by
+    the camera (MSX) look the same to it."""
+    scale = FINE_WIDTH / rgb.shape[1]
+    visible = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
+    visible = cv2.resize(visible, (FINE_WIDTH, max(1, round(rgb.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+    size = (visible.shape[1], visible.shape[0])
+    thermal = cv2.warpAffine(cv2.cvtColor(ir, cv2.COLOR_BGR2GRAY), matrix * scale, size, flags=cv2.INTER_AREA)
+    cover = cv2.warpAffine(np.ones(ir.shape[:2], np.uint8), matrix * scale, size, flags=cv2.INTER_NEAREST)
+    shared = cv2.erode(cover, np.ones((25, 25), np.uint8), borderValue=0) > 0  # away from the edge of the thermal view
+    if shared.sum() < MIN_SIDE * MIN_SIDE:
+        return False
+
+    def agreement(a: np.ndarray, b: np.ndarray) -> float:
+        a, b = a[shared] - a[shared].mean(), b[shared] - b[shared].mean()
+        power = float(np.sqrt((a * a).sum() * (b * b).sum()))
+        return float((a * b).sum()) / power if power > 1e-6 else 0.0
+
+    def detail(gray: np.ndarray) -> np.ndarray:
+        return gray.astype(np.float32) - cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 8)
+
+    edges = agreement(_edges(visible, 1.0, 31), _edges(thermal, 1.0, 31))
+    return edges > COPIED_EDGES or abs(agreement(detail(visible), detail(thermal))) > COPIED_DETAIL
 
 
 def corners(width: float, height: float) -> np.ndarray:

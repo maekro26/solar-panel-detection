@@ -1,19 +1,42 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PairResult } from "../api";
+import type { PairAlignment, PairResult } from "../api";
 import { DETECTORS, DROPPING, HOTSPOT, json, mockFetch, OPTIONS } from "../test/helpers";
 import { PairTab } from "./PairTab";
 
+const ALIGNMENT: PairAlignment = {
+  state: "aligned",
+  score: 0.6,
+  margin: 0.2,
+  ir_size: [80, 60],
+  matrix: [
+    [1, 0, 40],
+    [0, 1, 30],
+  ],
+  searched: [40, 30, 120, 90],
+};
 const RESULT: PairResult = {
+  mode: "pair",
   width: 160,
   height: 120,
   recoloured: false,
   detector: "pair-yolov8n",
   detections: [HOTSPOT, DROPPING],
   counts: { "Single Hotspot": 1, "Bird Droppings": 1 },
+  not_checked: [],
   warnings: [],
-  alignment: { state: "aligned", score: 0.6, margin: 0.2, ir_size: [80, 60], matrix: [[1, 0, 40], [0, 1, 30]], searched: [40, 30, 120, 90] },
+  alignment: ALIGNMENT,
+};
+const VISIBLE_ONLY: PairResult = {
+  ...RESULT,
+  mode: "visible_only",
+  detector: "dmpv-yolov8n",
+  detections: [DROPPING],
+  counts: { "Bird Droppings": 1 },
+  not_checked: ["Single Hotspot"],
+  warnings: ["no thermal image: thermal faults (Single Hotspot) were not checked"],
+  alignment: null,
 };
 const PAIR_OPTIONS = { ...OPTIONS, detector: "pair-yolov8n" };
 const PAIRED = DETECTORS.filter((d) => d.paired);
@@ -40,7 +63,7 @@ beforeEach(() => {
 });
 
 describe("PairTab", () => {
-  it("needs both pictures before it can run", async () => {
+  it("needs the visible picture before it can run", async () => {
     const { user } = setup();
     expect(screen.getByText(/Choose a thermal and a visible picture/)).toBeInTheDocument();
     expect(run()).toBeDisabled();
@@ -49,6 +72,35 @@ describe("PairTab", () => {
     await user.upload(screen.getByLabelText(/^Visible image/), visible());
     expect(run()).toBeEnabled();
     expect(screen.queryByText(/Choose a thermal/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("note")).not.toBeInTheDocument();
+  });
+
+  it("searches the visible picture alone, and says before and after what that leaves out", async () => {
+    const calls = mockFetch(() => json(VISIBLE_ONLY));
+    const { user } = setup();
+    await user.upload(screen.getByLabelText(/^Visible image/), visible());
+    expect(screen.getByRole("note")).toHaveTextContent("Hotspots and diode faults cannot be seen");
+    expect(screen.queryByLabelText(/^Align the thermal/)).not.toBeInTheDocument();
+    await user.click(run());
+
+    expect(await screen.findByRole("status")).toHaveTextContent("thermal faults (Single Hotspot) were not checked");
+    expect(screen.getByText(/visible picture only · Bird Droppings ×1/)).toBeInTheDocument();
+    expect(screen.getAllByRole("img", { name: "1 detections" })).toHaveLength(1);
+    const form = calls[0]!.init.body as FormData;
+    expect(form.has("ir")).toBe(false);
+    expect((form.get("rgb") as File).name).toBe("rgb.jpg");
+  });
+
+  it("drops a visible-only result when a thermal picture is added", async () => {
+    mockFetch(() => json(VISIBLE_ONLY));
+    const { user } = setup();
+    await user.upload(screen.getByLabelText(/^Visible image/), visible());
+    await user.click(run());
+    await screen.findByRole("table");
+    await user.upload(screen.getByLabelText(/^Thermal image/), thermal());
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("note")).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/^Align the thermal/)).toBeChecked();
   });
 
   it("sends each picture in its own field and draws the boxes on both, where they lie on each", async () => {
@@ -76,7 +128,7 @@ describe("PairTab", () => {
 
   it("turns the server's matrix round, scale and rotation included", async () => {
     const [a, b, tx, c, d, ty] = [1.9, -0.1, 25, 0.2, 2.1, 11] as const;
-    mockFetch(() => json({ ...RESULT, alignment: { ...RESULT.alignment, matrix: [[a, b, tx], [c, d, ty]] } }));
+    mockFetch(() => json({ ...RESULT, alignment: { ...ALIGNMENT, matrix: [[a, b, tx], [c, d, ty]] } }));
     const { user } = setup();
     await choosePair(user);
     await user.click(run());
@@ -90,13 +142,13 @@ describe("PairTab", () => {
   });
 
   it("can be told that the pair is registered already", async () => {
-    const off = { ...RESULT.alignment, state: "off", score: null, margin: null, ir_size: [160, 120], matrix: [[1, 0, 0], [0, 1, 0]] };
+    const off = { ...ALIGNMENT, state: "off", score: null, margin: null, ir_size: [160, 120], matrix: [[1, 0, 0], [0, 1, 0]] };
     const calls = mockFetch(() => json({ ...RESULT, alignment: { ...off, searched: [0, 0, 160, 120] } }));
     const { user } = setup();
+    await choosePair(user);
     expect(screen.queryByText(/must be registered already/)).not.toBeInTheDocument();
     await user.click(screen.getByLabelText("Align the thermal image to the visible one"));
     expect(screen.getByText(/must be registered already/)).toBeInTheDocument();
-    await choosePair(user);
     await user.click(run());
     expect(await screen.findByText(/used as they are/)).toBeInTheDocument();
     expect(JSON.parse((calls[0]!.init.body as FormData).get("options") as string)).toMatchObject({ align: "off" });
@@ -107,7 +159,7 @@ describe("PairTab", () => {
     ["aligned", [0, 0, 160, 120], /· aligned ·/],
     ["registered", [0, 0, 160, 120], /· already aligned ·/],
   ])("says how it went: %s over the whole frame", async (state, searched, words) => {
-    mockFetch(() => json({ ...RESULT, alignment: { ...RESULT.alignment, state, searched } }));
+    mockFetch(() => json({ ...RESULT, alignment: { ...ALIGNMENT, state, searched } }));
     const { user } = setup();
     await choosePair(user);
     await user.click(run());
@@ -155,10 +207,12 @@ describe("PairTab", () => {
     expect(onOptions).toHaveBeenCalledWith({ ...PAIR_OPTIONS, detector: "pair-yolo12n" });
   });
 
-  it("cannot run without weights for a pair detector", async () => {
+  it("without weights for a pair detector can search a visible picture, but no pair", async () => {
     const { user } = setup(PAIRED.map((d) => ({ ...d, ready: false })));
-    await choosePair(user);
-    expect(run()).toBeDisabled();
     expect(screen.getByText(/no weights for a pair detector/)).toBeInTheDocument();
+    await user.upload(screen.getByLabelText(/^Visible image/), visible());
+    expect(run()).toBeEnabled();
+    await user.upload(screen.getByLabelText(/^Thermal image/), thermal());
+    expect(run()).toBeDisabled();
   });
 });

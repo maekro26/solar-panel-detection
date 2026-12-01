@@ -22,10 +22,12 @@ from pvinspect.imaging import decode_image
 from pvinspect.streams import StreamManager
 
 from .conftest import (
+    FakeBackend,
     FakeSource,
     as_thermal,
     as_visible,
     gray_frame,
+    heat,
     jpeg,
     png,
     scene,
@@ -268,11 +270,16 @@ def test_without_alignment_the_sizes_must_match_even_if_scaling_would_hide_it(ma
     assert (body["width"], body["height"]) == (100, 50)
 
 
+def rainbow(gray):
+    """A thermal picture in a palette the models do not know."""
+    return cv2.applyColorMap(cv2.GaussianBlur(gray, (0, 0), 1.5), cv2.COLORMAP_JET)
+
+
 PLACEMENT = np.array([[1.5, 0.0, 100.0], [0.0, 1.5, 70.0]])  # thermal 300x220 -> visible 640x480
 
 
 def raw_pair():
-    return pair(ir=thermal_view(scene(), PLACEMENT, (300, 220)), rgb=as_visible(scene()))
+    return pair(ir=thermal_view(heat(), PLACEMENT, (300, 220)), rgb=as_visible(scene()))
 
 
 def test_a_raw_pair_is_aligned_and_only_the_shared_part_is_searched(client, backends):
@@ -293,11 +300,16 @@ def test_a_raw_pair_is_aligned_and_only_the_shared_part_is_searched(client, back
 
 
 def test_both_halves_of_what_the_model_sees_show_the_same_place(client, backends):
-    client.post("/api/v1/pairs", files=raw_pair())
+    body = client.post("/api/v1/pairs", files=raw_pair()).json()
     seen = backends["yolov8n_mid_1024"].image
-    thermal, visible = cv2.cvtColor(seen[..., :3], cv2.COLOR_BGR2GRAY), seen[..., 0]
+    thermal, visible = cv2.cvtColor(seen[..., :3], cv2.COLOR_BGR2GRAY), seen[..., 3:]
+    x1, y1, x2, y2 = body["alignment"]["searched"]
+    assert np.array_equal(visible, as_visible(scene())[y1:y2, x1:x2])
+    # The heat of that very cut-out, not of a neighbouring one.
     inner = (slice(10, -10), slice(10, -10))
-    assert np.corrcoef(thermal[inner].ravel(), visible[inner].ravel())[0, 1] < -0.85  # inverted brightness, same scene
+    right, wrong = heat()[y1:y2, x1:x2], heat()[y1 + 25 : y2 + 25, x1 + 25 : x2 + 25]
+    likeness = [np.corrcoef(thermal[inner].ravel(), w[inner].ravel())[0, 1] for w in (right, wrong)]
+    assert likeness[0] > 0.9 > likeness[1] + 0.1
 
 
 def test_large_raw_pairs_are_answered_in_the_scaled_frame(make_client):
@@ -316,14 +328,14 @@ def test_a_raw_pair_is_rendered_with_the_thermal_image_laid_onto_the_visible_one
 
 def test_a_nearly_registered_pair_keeps_the_whole_frame(client):
     shift = np.array([[0.98, 0.0, 10.0], [0.0, 0.98, 4.0]])
-    files = pair(ir=thermal_view(scene(), shift, (640, 480)), rgb=as_visible(scene()))
+    files = pair(ir=thermal_view(heat(), shift, (640, 480)), rgb=as_visible(scene()))
     found = client.post("/api/v1/pairs", files=files).json()["alignment"]
     assert found["state"] == "aligned" and found["searched"] == [0, 0, 640, 480]
     assert np.allclose(found["matrix"], shift, atol=3)
 
 
 def test_a_registered_pair_is_left_exactly_as_it_is(client, backends):
-    files = pair(ir=as_thermal(scene()), rgb=as_visible(scene()))
+    files = pair(ir=as_thermal(heat()), rgb=as_visible(scene()))
     body = client.post("/api/v1/pairs", files=files).json()
     assert (body["alignment"]["state"], body["warnings"]) == ("registered", [])
     assert body["alignment"]["matrix"] == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
@@ -339,7 +351,7 @@ def test_an_unalignable_pair_of_one_size_is_used_as_it_is_with_a_warning(client)
 
 
 def test_an_unalignable_pair_of_two_sizes_is_refused(client, backends):
-    files = pair(ir=thermal_view(scene(seed=3), PLACEMENT, (300, 220)), rgb=as_visible(scene(seed=103)))
+    files = pair(ir=thermal_view(heat(seed=3), PLACEMENT, (300, 220)), rgb=as_visible(scene(seed=103)))
     response = client.post("/api/v1/pairs", files=files)
     assert response.status_code == 422
     assert "could not be aligned" in response.json()["detail"]
@@ -368,8 +380,8 @@ def test_swapped_images_are_refused(client):
 @pytest.mark.parametrize(
     ("frames", "words"),
     [
-        ({"ir": visible_frame(), "rgb": visible_frame()}, "palette the model was trained on"),
-        ({"ir": thermal_frame(), "rgb": thermal_frame()}, "looks like a thermal one"),
+        ({"ir": rainbow(heat()), "rgb": as_visible(scene())}, "palette the model was trained on"),
+        ({"ir": as_thermal(heat(seed=1)), "rgb": as_thermal(heat(seed=2))}, "looks like a thermal one"),
     ],
 )
 def test_a_doubtful_pair_is_detected_with_a_warning(client, frames, words):
@@ -378,10 +390,101 @@ def test_a_doubtful_pair_is_detected_with_a_warning(client, frames, words):
     assert [words in w for w in response.json()["warnings"]] == [True]
 
 
-@pytest.mark.parametrize("missing", ["ir", "rgb"])
-def test_a_pair_needs_both_images(client, missing):
+def test_a_recoloured_photo_is_refused_as_a_thermal_image(client, backends):
+    photo = as_visible(scene())
+    fake = cv2.applyColorMap(cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY), cv2.COLORMAP_INFERNO)
+    for options in ({}, {"align": "off"}):
+        data = {"options": json.dumps(options)}
+        response = client.post("/api/v1/pairs", files=pair(ir=fake, rgb=photo), data=data)
+        assert response.status_code == 422
+        assert "looks made from the visible one" in response.json()["detail"]
+    assert backends == {}
+
+
+def test_a_recoloured_cut_out_is_refused_too(client, backends):
+    photo = as_visible(scene())
+    cut = cv2.warpAffine(photo, PLACEMENT, (300, 220), flags=cv2.INTER_AREA | cv2.WARP_INVERSE_MAP)
+    fake = cv2.applyColorMap(cv2.cvtColor(cut, cv2.COLOR_BGR2GRAY), cv2.COLORMAP_INFERNO)
+    response = client.post("/api/v1/pairs", files=pair(ir=fake, rgb=photo))
+    assert response.status_code == 422 and backends == {}
+
+
+# ---- the visible image alone -------------------------------------------------------------------------------------
+
+
+def visible_alone(frame=None):
+    return {"rgb": ("rgb.png", png(visible_frame() if frame is None else frame), "image/png")}
+
+
+@pytest.mark.parametrize(
+    ("options", "ran", "weights"),
+    [
+        ({}, "dmpv-yolov8n", "yolov8n_rgb"),
+        ({"detector": "pair-yolo12n"}, "dmpv-yolo12n", "yolo12n_rgb"),
+    ],
+)
+def test_without_a_thermal_image_only_visible_faults_are_looked_for(client, backends, options, ran, weights):
+    data = {"options": json.dumps(options)}
+    response = client.post("/api/v1/pairs", files=visible_alone(), data=data)
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["mode"], body["detector"], body["alignment"], body["recoloured"]) == ("visible_only", ran, None, False)
+    assert body["counts"] == {"Bird Droppings": 1}, "the model's hotspot must not be reported"
+    assert body["not_checked"] == ["Single Hotspot", "Large-area Hotspot", "Diode Short Circuit"]
+    assert ["were not checked" in w for w in body["warnings"]] == [True]
+    assert list(backends) == [weights], "no pair model, no made-up thermal image"
+    assert backends[weights].calls[0]["shape"] == (120, 160, 3)
+
+
+def test_a_pair_checks_every_class(client):
+    body = client.post("/api/v1/pairs", files=pair(), data=OFF).json()
+    assert (body["mode"], body["not_checked"]) == ("pair", [])
+
+
+def test_thresholds_apply_to_the_visible_image_alone(client, backends):
+    data = {"options": json.dumps({"conf": 0.85, "iou": 0.5})}
+    assert client.post("/api/v1/pairs", files=visible_alone(), data=data).json()["counts"] == {}
+    assert backends["yolov8n_rgb"].calls[0] == {"shape": (120, 160, 3), "conf": 0.85, "iou": 0.5, "imgsz": 640}
+
+
+def test_the_visible_image_alone_can_be_rendered(client):
+    response = client.post("/api/v1/pairs?render=rgb", files=visible_alone())
+    assert response.headers["content-type"] == "image/jpeg"
+    assert decode_image(response.content).shape == (120, 160, 3)
+    response = client.post("/api/v1/pairs?render=ir", files=visible_alone())
+    assert response.status_code == 422 and "no thermal image to draw on" in response.json()["detail"]
+
+
+def test_a_thermal_picture_sent_as_the_visible_one_alone_gets_a_warning(client):
+    body = client.post("/api/v1/pairs", files=visible_alone(thermal_frame())).json()
+    assert [w for w in body["warnings"] if "looks like a thermal one" in w]
+
+
+def test_the_fallback_needs_the_visible_weights_not_the_pair_ones(make_client, tmp_path):
+    (tmp_path / "yolov8n_rgb.pt").write_bytes(b"x")
+    seen = FakeBackend(tmp_path / "yolov8n_rgb.pt")
+    client = make_client(registry_=DetectorRegistry(tmp_path, loader=lambda path: seen))
+    assert client.post("/api/v1/pairs", files=visible_alone()).status_code == 200
+    data = {"options": json.dumps({"detector": "pair-yolo12n"})}
+    response = client.post("/api/v1/pairs", files=visible_alone(), data=data)
+    assert response.status_code == 503 and "yolo12n_rgb.pt" in response.json()["detail"]
+
+
+def test_a_one_image_detector_is_refused_for_the_visible_image_alone_too(client):
+    data = {"options": json.dumps({"detector": "dmpv-yolov8n"})}
+    response = client.post("/api/v1/pairs", files=visible_alone(), data=data)
+    assert response.status_code == 422 and "for a pair use" in response.json()["detail"]
+
+
+def test_a_visible_image_alone_is_scaled_down_like_any_other(make_client):
+    client = make_client(max_image_side=80)
+    body = client.post("/api/v1/pairs", files=visible_alone()).json()
+    assert (body["width"], body["height"]) == (80, 60)
+
+
+def test_the_visible_image_is_always_needed(client):
     files = pair()
-    del files[missing]
+    del files["rgb"]
     assert client.post("/api/v1/pairs", files=files).status_code == 422
 
 

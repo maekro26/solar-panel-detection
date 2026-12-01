@@ -12,11 +12,18 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from ..detection import Detection, DetectorInfo
-from ..errors import InvalidMedia, NotFound, PayloadTooLarge
+from ..errors import InvalidMedia, NotFound, PairMismatch, PayloadTooLarge
 from ..imaging import Modality, decode_image, encode_jpeg
 from ..jobs import JobInfo, JobState, VideoOptions
 from ..media import SNIFF_BYTES, looks_like_video
-from ..pipeline import AlignmentState, FramePipeline, PairOptions, PipelineOptions, process_pair
+from ..pipeline import (
+    AlignmentState,
+    FramePipeline,
+    PairOptions,
+    PipelineOptions,
+    process_pair,
+    process_visible_only,
+)
 from ..streams import StreamInfo
 from .deps import Services, Svc, require_api_key
 
@@ -105,14 +112,39 @@ class PairAlignment(BaseModel):
 
 
 class PairImageResult(BaseModel):
+    mode: Literal["pair", "visible_only"]  # visible_only: there was no thermal image
     width: int  # of the frame the boxes refer to: the visible image, scaled down first if it is large
     height: int
     recoloured: bool  # the thermal image was grayscale
-    detector: str
+    detector: str  # the one that ran: without a thermal image not the one asked for
     detections: list[Detection]
     counts: dict[str, int]
+    not_checked: list[str]  # classes nothing can be said about, found or not
     warnings: list[str]
-    alignment: PairAlignment
+    alignment: PairAlignment | None
+
+
+def _detect_visible_only(
+    services: Services, rgb: bytes, options: PairOptions, render: Modality | None
+) -> Response | PairImageResult:
+    if render == "ir":
+        raise PairMismatch("there is no thermal image to draw on")
+    side = services.settings.max_image_side
+    result = process_visible_only(services.registry, decode_image(rgb), options, max_side=side)
+    if render:
+        return Response(encode_jpeg(result.annotated(), 90), media_type="image/jpeg")
+    return PairImageResult(
+        mode="visible_only",
+        width=result.rgb.shape[1],
+        height=result.rgb.shape[0],
+        recoloured=False,
+        detector=result.detector,
+        detections=result.detections,
+        counts=dict(Counter(d.cls for d in result.detections).most_common()),
+        not_checked=result.not_checked,
+        warnings=result.warnings,
+        alignment=None,
+    )
 
 
 def _detect_pair(
@@ -123,12 +155,14 @@ def _detect_pair(
     if render:
         return Response(encode_jpeg(result.annotated(render), 90), media_type="image/jpeg")
     return PairImageResult(
+        mode="pair",
         width=result.rgb.shape[1],
         height=result.rgb.shape[0],
         recoloured=result.recoloured,
         detector=options.detector,
         detections=result.detections,
         counts=dict(Counter(d.cls for d in result.detections).most_common()),
+        not_checked=[],
         warnings=result.warnings,
         alignment=PairAlignment(
             state=result.state,
@@ -144,8 +178,8 @@ def _detect_pair(
 @router.post("/pairs", response_model=PairImageResult, responses={200: {"content": {"image/jpeg": {}}}})
 async def detect_pair(
     services: Svc,
-    ir: Annotated[UploadFile, File(description="The thermal image")],
-    rgb: Annotated[UploadFile, File(description="The visible image of the same scene")],
+    rgb: Annotated[UploadFile, File(description="The visible image")],
+    ir: Annotated[UploadFile | None, File(description="The thermal image of the same scene")] = None,
     options: OptionsJson = "{}",
     render: Annotated[
         Modality | None,
@@ -153,10 +187,13 @@ async def detect_pair(
     ] = None,
 ) -> Response | PairImageResult:
     """The thermal image is laid onto the visible one first (`"align": "off"` for a pair that is already registered).
-    Boxes are in pixels of the visible image."""
+    Boxes are in pixels of the visible image. Without a thermal image only faults that show in visible light are looked
+    for, and `not_checked` lists the others."""
     opts = _parse(PairOptions, options)
-    ir_data = await _read_image(services, ir, "the thermal image")
     rgb_data = await _read_image(services, rgb, "the visible image")
+    if ir is None:
+        return await run_in_threadpool(_detect_visible_only, services, rgb_data, opts, render)
+    ir_data = await _read_image(services, ir, "the thermal image")
     return await run_in_threadpool(_detect_pair, services, ir_data, rgb_data, opts, render)
 
 

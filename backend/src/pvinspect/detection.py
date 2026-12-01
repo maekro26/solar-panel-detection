@@ -49,6 +49,7 @@ class DetectorSpec:
     classes: tuple[str, ...]
     pair: str | None = None  # weights of a dual-branch model, which reads a thermal and a visible image together
     image_size: int = IMAGE_SIZE
+    alone: str | None = None  # pair detectors: the one-image detector to use when there is only the visible image
 
 
 SPECS: tuple[DetectorSpec, ...] = (
@@ -66,10 +67,24 @@ SPECS: tuple[DetectorSpec, ...] = (
         CLOSEUP_CLASSES,
     ),
     DetectorSpec(
-        "pair-yolov8n", "Thermal + visible · YOLOv8n, 1024 px", "dmpv", {}, DMPV_CLASSES, "yolov8n_mid_1024", 1024
+        "pair-yolov8n",
+        "Thermal + visible · YOLOv8n, 1024 px",
+        "dmpv",
+        {},
+        DMPV_CLASSES,
+        pair="yolov8n_mid_1024",
+        image_size=1024,
+        alone="dmpv-yolov8n",
     ),
     DetectorSpec(
-        "pair-yolo12n", "Thermal + visible · YOLO12n, 1024 px", "dmpv", {}, DMPV_CLASSES, "yolo12n_mid_1024", 1024
+        "pair-yolo12n",
+        "Thermal + visible · YOLO12n, 1024 px",
+        "dmpv",
+        {},
+        DMPV_CLASSES,
+        pair="yolo12n_mid_1024",
+        image_size=1024,
+        alone="dmpv-yolo12n",
     ),
 )
 DEFAULT_DETECTOR = SPECS[0].key
@@ -221,13 +236,23 @@ class DetectorRegistry:
         size = self.spec(detector).image_size
         return self._backend(path).predict(stack_pair(ir, rgb), conf=conf, iou=iou, imgsz=size)
 
-    def require_pair(self, key: str) -> Path:
-        """The weights of a pair detector, or a clear error."""
+    def _pair_spec(self, key: str) -> DetectorSpec:
         spec = self.spec(key)
         if spec.pair is None:
             raise UnsupportedModality(
                 f"{spec.key} works on one image; for a pair use {' or '.join(s.key for s in SPECS if s.pair)}"
             )
+        return spec
+
+    def visible_only(self, key: str) -> str:
+        """The detector that stands in for a pair detector when there is no thermal image."""
+        alone = self._pair_spec(key).alone
+        assert alone is not None
+        return alone
+
+    def require_pair(self, key: str) -> Path:
+        """The weights of a pair detector, or a clear error."""
+        spec = self._pair_spec(key)
         path = self.pair_path(spec)
         if path is None:
             raise WeightsMissing(f"weights for {spec.key} not found: {self._dir / spec.pair}.pt")

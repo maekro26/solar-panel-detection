@@ -7,8 +7,15 @@ import cv2
 import numpy as np
 from pydantic import BaseModel, Field
 
-from .alignment import Alignment, align, corners, is_registered, transform
-from .detection import DEFAULT_DETECTOR, DEFAULT_PAIR_DETECTOR, Detection, DetectorRegistry
+from .alignment import Alignment, align, corners, is_registered, made_from_visible, transform
+from .detection import (
+    DEFAULT_DETECTOR,
+    DEFAULT_PAIR_DETECTOR,
+    DMPV_CLASSES,
+    THERMAL_CLASSES,
+    Detection,
+    DetectorRegistry,
+)
 from .errors import PairMismatch
 from .imaging import Modality, check_pair, draw_boxes, fit_within, guess_modality, is_gray, recolour
 from .tracking import Tracker
@@ -85,6 +92,13 @@ def process_pair(
                 "the pair could not be aligned and was used as it is: boxes may be off on one of the images"
             )
 
+    if made_from_visible(ir, rgb, matrix):
+        raise PairMismatch(
+            "the thermal image looks made from the visible one (a recoloured photo), so it holds no temperatures and "
+            "thermal faults found in it would be invented. Send the visible image alone instead. If it comes from a "
+            "thermal camera that mixes visible edges in (MSX), export the plain thermal image"
+        )
+
     frame = fit_within(rgb, max_side)
     ratio = np.array([frame.shape[1] / rgb.shape[1], frame.shape[0] / rgb.shape[0]])
     matrix = matrix * ratio[:, None]
@@ -100,6 +114,33 @@ def process_pair(
         d.box = (round(bx1 + x1, 1), round(by1 + y1, 1), round(bx2 + x1, 1), round(by2 + y1, 1))
     size = (ir.shape[1], ir.shape[0])
     return PairResult(laid, frame, recoloured, detections, warnings, state, found, size, matrix, searched)
+
+
+@dataclass
+class VisibleResult:
+    """A pair detector asked with the visible image only: what can be seen in visible light, and nothing thermal."""
+
+    rgb: np.ndarray
+    detector: str  # the one-image detector that ran
+    detections: list[Detection]
+    warnings: list[str]
+    not_checked: list[str]  # classes
+
+    def annotated(self) -> np.ndarray:
+        return draw_boxes(self.rgb, ((d.box, d.cls, caption(d)) for d in self.detections))
+
+
+def process_visible_only(
+    registry: DetectorRegistry, rgb: np.ndarray, options: PairOptions, *, max_side: int
+) -> VisibleResult:
+    detector = registry.visible_only(options.detector)
+    frame = fit_within(rgb, max_side)
+    not_checked = [name for name in DMPV_CLASSES if name in THERMAL_CLASSES]
+    warnings = [f"no thermal image: thermal faults ({', '.join(not_checked)}) were not checked"]
+    if guess_modality(rgb) == "ir":
+        warnings.append("the visible image looks like a thermal one")
+    detections = registry.detect(frame, detector=detector, modality="rgb", conf=options.conf, iou=options.iou)
+    return VisibleResult(frame, detector, detections, warnings, not_checked)
 
 
 def _shared_area(matrix: np.ndarray, ir: np.ndarray, frame: np.ndarray) -> tuple[int, int, int, int]:
