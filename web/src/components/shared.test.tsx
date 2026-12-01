@@ -43,7 +43,7 @@ describe("OptionsPanel", () => {
 
   it("does not offer detectors whose weights are missing", () => {
     render(<OptionsPanel detectors={DETECTORS} value={OPTIONS} onChange={() => undefined} />);
-    const missing = screen.getByRole("option", { name: /YOLO12n \(no weights on the server\)/ });
+    const missing = screen.getByRole("option", { name: /Drone frame · YOLO12n \(no weights on the server\)/ });
     expect(missing).toBeDisabled();
     expect(screen.getByRole("option", { name: "Drone frame · YOLOv8n" })).toBeEnabled();
   });

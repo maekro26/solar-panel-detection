@@ -16,6 +16,7 @@ export interface DetectorInfo {
   kind: string;
   classes: string[];
   modalities: Modality[];
+  paired: boolean; // takes a thermal and a visible image together, not one image
   ready: boolean;
 }
 
@@ -26,6 +27,8 @@ export interface Options {
   iou: number;
   show_all: boolean;
 }
+
+export type PairOptions = Pick<Options, "detector" | "conf" | "iou"> & { align: "auto" | "off" };
 
 export interface VideoOptions extends Options {
   stride: number;
@@ -41,6 +44,26 @@ export interface ImageResult {
   detector: string;
   detections: Detection[];
   counts: Record<string, number>;
+}
+
+export interface PairResult {
+  width: number;
+  height: number;
+  recoloured: boolean;
+  detector: string;
+  detections: Detection[];
+  counts: Record<string, number>;
+  warnings: string[];
+  alignment: PairAlignment;
+}
+
+export interface PairAlignment {
+  state: "aligned" | "registered" | "failed" | "off";
+  score: number | null;
+  margin: number | null;
+  ir_size: [number, number]; // of the thermal picture as uploaded
+  matrix: [number[], number[]]; // 2x3: pixel of that picture -> pixel of the width x height frame
+  searched: [number, number, number, number]; // x1, y1, x2, y2 in the frame: what both pictures show
 }
 
 export interface ClassSummary {
@@ -117,6 +140,7 @@ export type StreamEvent =
   | { type: "error"; detail: string };
 
 export const DEFAULT_OPTIONS: Options = { detector: "dmpv-yolov8n", modality: "auto", conf: 0.25, iou: 0.7, show_all: false };
+export const DEFAULT_PAIR_OPTIONS: Options = { ...DEFAULT_OPTIONS, detector: "pair-yolov8n" };
 
 export class ApiError extends Error {
   constructor(
@@ -205,6 +229,14 @@ export const api = {
 
   detectImage: (file: File, options: Options) =>
     request<ImageResult>("/api/v1/images", { method: "POST", body: upload(file, file.name, options) }),
+
+  detectPair: (ir: File, rgb: File, { detector, conf, iou, align }: PairOptions) => {
+    const form = new FormData();
+    form.append("ir", ir, ir.name);
+    form.append("rgb", rgb, rgb.name);
+    form.append("options", JSON.stringify({ detector, conf, iou, align }));
+    return request<PairResult>("/api/v1/pairs", { method: "POST", body: form });
+  },
 
   submitVideo: (file: File, options: VideoOptions) =>
     request<JobInfo>("/api/v1/videos", { method: "POST", body: upload(file, file.name, options) }),

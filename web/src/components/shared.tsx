@@ -26,8 +26,9 @@ export function OptionsPanel(props: {
   value: Options;
   onChange: (value: Options) => void;
   disabled?: boolean;
+  paired?: boolean; // a pair has both input kinds and reports every class: those two choices do not apply
 }) {
-  const { detectors, value, onChange, disabled } = props;
+  const { detectors, value, onChange, disabled, paired } = props;
   const set = (patch: Partial<Options>) => onChange({ ...value, ...patch });
   return (
     <fieldset className="options" disabled={disabled}>
@@ -43,16 +44,18 @@ export function OptionsPanel(props: {
           ))}
         </select>
       </label>
-      <label>
-        Input type
-        <select value={value.modality} onChange={(e) => set({ modality: e.target.value as ModalityChoice })}>
-          {INPUT_KINDS.map(([key, text]) => (
-            <option key={key} value={key}>
-              {text}
-            </option>
-          ))}
-        </select>
-      </label>
+      {!paired && (
+        <label>
+          Input type
+          <select value={value.modality} onChange={(e) => set({ modality: e.target.value as ModalityChoice })}>
+            {INPUT_KINDS.map(([key, text]) => (
+              <option key={key} value={key}>
+                {text}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <label>
         Confidence threshold: {value.conf.toFixed(2)}
         <input
@@ -64,42 +67,58 @@ export function OptionsPanel(props: {
           onChange={(e) => set({ conf: Number(e.target.value) })}
         />
       </label>
-      <label className="check">
-        <input type="checkbox" checked={value.show_all} onChange={(e) => set({ show_all: e.target.checked })} />
-        Show every class the model outputs
-      </label>
+      {!paired && (
+        <label className="check">
+          <input type="checkbox" checked={value.show_all} onChange={(e) => set({ show_all: e.target.checked })} />
+          Show every class the model outputs
+        </label>
+      )}
     </fieldset>
   );
 }
 
+/** A picture that shows the frame's scene from elsewhere: its size, and the frame pixel -> picture pixel matrix. */
+export interface View {
+  width: number;
+  height: number;
+  matrix: [number, number, number, number, number, number]; // as SVG's matrix(a, b, c, d, e, f)
+}
+
 /** Draws boxes over its child (an image or a video). Box coordinates are in a width x height frame. */
-export function BoxOverlay(props: { width: number; height: number; detections: Detection[]; children: ReactNode }) {
-  const { width, height, detections, children } = props;
+export function BoxOverlay(props: { width: number; height: number; detections: Detection[]; view?: View; children: ReactNode }) {
+  const { width, height, detections, view, children } = props;
   const fontSize = Math.max(11, Math.min(width, height) / 32);
   return (
     <div className="overlay">
       {children}
-      <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label={`${detections.length} detections`}>
-        {detections.map((d, i) => {
-          const [x1, y1, x2, y2] = d.box;
-          const color = colorFor(d.cls);
-          return (
-            <g key={i}>
-              <rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="none" stroke={color} strokeWidth={Math.max(2, fontSize / 6)} />
-              <text
-                x={x1 + 2}
-                y={Math.max(y1 - 4, fontSize)}
-                fontSize={fontSize}
-                fill="#fff"
-                stroke={color}
-                strokeWidth={fontSize / 5}
-                paintOrder="stroke"
-              >
-                {label(d)}
-              </text>
-            </g>
-          );
-        })}
+      <svg
+        viewBox={`0 0 ${view?.width ?? width} ${view?.height ?? height}`}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={`${detections.length} detections`}
+      >
+        <g transform={view && `matrix(${view.matrix.join(" ")})`}>
+          {detections.map((d, i) => {
+            const [x1, y1, x2, y2] = d.box;
+            const color = colorFor(d.cls);
+            return (
+              <g key={i}>
+                <rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="none" stroke={color} strokeWidth={Math.max(2, fontSize / 6)} />
+                <text
+                  x={x1 + 2}
+                  y={Math.max(y1 - 4, fontSize)}
+                  fontSize={fontSize}
+                  fill="#fff"
+                  stroke={color}
+                  strokeWidth={fontSize / 5}
+                  paintOrder="stroke"
+                >
+                  {label(d)}
+                </text>
+              </g>
+            );
+          })}
+        </g>
       </svg>
     </div>
   );

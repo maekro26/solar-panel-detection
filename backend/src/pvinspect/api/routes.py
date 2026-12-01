@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, BinaryIO, Literal
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, model_validator
@@ -16,7 +16,7 @@ from ..errors import InvalidMedia, NotFound, PayloadTooLarge
 from ..imaging import Modality, decode_image, encode_jpeg
 from ..jobs import JobInfo, JobState, VideoOptions
 from ..media import SNIFF_BYTES, looks_like_video
-from ..pipeline import FramePipeline, PipelineOptions
+from ..pipeline import AlignmentState, FramePipeline, PairOptions, PipelineOptions, process_pair
 from ..streams import StreamInfo
 from .deps import Services, Svc, require_api_key
 
@@ -80,11 +80,84 @@ async def detect_image(
     render: Annotated[bool, Query(description="Answer with the annotated picture (JPEG) instead of JSON")] = False,
 ) -> Response | ImageResult:
     opts = _parse(PipelineOptions, options)
+    data = await _read_image(services, file, "the image")
+    return await run_in_threadpool(_detect_image, services, data, opts, render)
+
+
+async def _read_image(services: Services, file: UploadFile, what: str) -> bytes:
     limit = services.settings.max_image_bytes
     data = await file.read(limit + 1)
     if len(data) > limit:
-        raise PayloadTooLarge(f"the image is larger than {limit >> 20} MiB")
-    return await run_in_threadpool(_detect_image, services, data, opts, render)
+        raise PayloadTooLarge(f"{what} is larger than {limit >> 20} MiB")
+    return data
+
+
+# ---- image pairs -------------------------------------------------------------------------------------------------
+
+
+class PairAlignment(BaseModel):
+    state: AlignmentState
+    score: float | None  # how well the edges of the two agree, 0..1
+    margin: float | None  # lead over the next best placement; small: uncertain
+    ir_size: tuple[int, int]  # width, height of the uploaded thermal image
+    matrix: list[list[float]]  # 2x3: pixel of the uploaded thermal image -> pixel of the frame the boxes refer to
+    searched: tuple[int, int, int, int]  # x1, y1, x2, y2 in that frame: the part both images show
+
+
+class PairImageResult(BaseModel):
+    width: int  # of the frame the boxes refer to: the visible image, scaled down first if it is large
+    height: int
+    recoloured: bool  # the thermal image was grayscale
+    detector: str
+    detections: list[Detection]
+    counts: dict[str, int]
+    warnings: list[str]
+    alignment: PairAlignment
+
+
+def _detect_pair(
+    services: Services, ir: bytes, rgb: bytes, options: PairOptions, render: Modality | None
+) -> Response | PairImageResult:
+    side = services.settings.max_image_side
+    result = process_pair(services.registry, decode_image(ir), decode_image(rgb), options, max_side=side)
+    if render:
+        return Response(encode_jpeg(result.annotated(render), 90), media_type="image/jpeg")
+    return PairImageResult(
+        width=result.rgb.shape[1],
+        height=result.rgb.shape[0],
+        recoloured=result.recoloured,
+        detector=options.detector,
+        detections=result.detections,
+        counts=dict(Counter(d.cls for d in result.detections).most_common()),
+        warnings=result.warnings,
+        alignment=PairAlignment(
+            state=result.state,
+            score=result.alignment.score if result.alignment else None,
+            margin=result.alignment.margin if result.alignment else None,
+            ir_size=result.ir_size,
+            matrix=[[round(float(v), 6) for v in row] for row in result.matrix],
+            searched=result.searched,
+        ),
+    )
+
+
+@router.post("/pairs", response_model=PairImageResult, responses={200: {"content": {"image/jpeg": {}}}})
+async def detect_pair(
+    services: Svc,
+    ir: Annotated[UploadFile, File(description="The thermal image")],
+    rgb: Annotated[UploadFile, File(description="The visible image of the same scene")],
+    options: OptionsJson = "{}",
+    render: Annotated[
+        Modality | None,
+        Query(description="Answer with the boxes drawn on this one (JPEG; the thermal one aligned), not JSON"),
+    ] = None,
+) -> Response | PairImageResult:
+    """The thermal image is laid onto the visible one first (`"align": "off"` for a pair that is already registered).
+    Boxes are in pixels of the visible image."""
+    opts = _parse(PairOptions, options)
+    ir_data = await _read_image(services, ir, "the thermal image")
+    rgb_data = await _read_image(services, rgb, "the visible image")
+    return await run_in_threadpool(_detect_pair, services, ir_data, rgb_data, opts, render)
 
 
 # ---- videos ------------------------------------------------------------------------------------------------------

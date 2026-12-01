@@ -7,6 +7,7 @@ import pytest
 
 from pvinspect.detection import (
     DEFAULT_DETECTOR,
+    DEFAULT_PAIR_DETECTOR,
     IMAGE_SIZE,
     SPECS,
     Detection,
@@ -16,7 +17,7 @@ from pvinspect.detection import (
 )
 from pvinspect.errors import UnknownDetector, UnsupportedModality, WeightsMissing
 
-from .conftest import DROPPING, HOTSPOT, FakeBackend, thermal_frame
+from .conftest import DROPPING, HOTSPOT, FakeBackend, thermal_frame, visible_frame
 
 # ---- the registry ------------------------------------------------------------------------------------------------
 
@@ -27,6 +28,8 @@ def test_describe_reports_every_detector_ready_when_all_weights_exist(registry):
     assert all(i.ready for i in infos)
     assert infos[0].modalities == ["ir", "rgb"]
     assert infos[2].modalities == ["rgb"]
+    assert [i.key for i in infos if i.paired] == ["pair-yolov8n", "pair-yolo12n"]
+    assert all(i.modalities == [] for i in infos if i.paired), "a pair detector takes no single image"
     assert "Single Hotspot" in infos[0].classes
 
 
@@ -84,7 +87,7 @@ def test_the_closeup_detector_is_not_filtered(registry, backends):
 def test_thresholds_reach_the_model(registry, backends):
     found = registry.detect(thermal_frame(), detector=DEFAULT_DETECTOR, modality="ir", conf=0.95, iou=0.4)
     assert found == []
-    assert backends["yolov8n_ir"].calls == [{"shape": (120, 160, 3), "conf": 0.95, "iou": 0.4}]
+    assert backends["yolov8n_ir"].calls == [{"shape": (120, 160, 3), "conf": 0.95, "iou": 0.4, "imgsz": 640}]
 
 
 def test_each_model_is_loaded_once(weights_dir):
@@ -125,6 +128,40 @@ def test_require(registry, tmp_path):
         empty.require(DEFAULT_DETECTOR, "rgb")
 
 
+# ---- pairs -------------------------------------------------------------------------------------------------------
+
+
+def test_a_pair_goes_to_the_dual_branch_model_as_six_channels_thermal_first(registry, backends):
+    ir, rgb = thermal_frame(), visible_frame()
+    found = registry.detect_pair(ir, rgb, detector="pair-yolo12n", conf=0.25, iou=0.6)
+    assert [d.cls for d in found] == ["Single Hotspot", "Bird Droppings"], "it sees both inputs: no class is hidden"
+    assert list(backends) == ["yolo12n_mid_1024"]
+    backend = backends["yolo12n_mid_1024"]
+    assert backend.calls == [{"shape": (120, 160, 6), "conf": 0.25, "iou": 0.6, "imgsz": 1024}]
+    assert np.array_equal(backend.image[..., :3], ir) and np.array_equal(backend.image[..., 3:], rgb)
+
+
+def test_one_image_detectors_and_pair_detectors_are_not_interchangeable(registry, backends):
+    with pytest.raises(UnsupportedModality, match="for a pair use pair-yolov8n or pair-yolo12n"):
+        registry.detect_pair(thermal_frame(), visible_frame(), detector=DEFAULT_DETECTOR, conf=0.25, iou=0.7)
+    with pytest.raises(UnsupportedModality, match="image pairs only"):
+        registry.detect(thermal_frame(), detector=DEFAULT_PAIR_DETECTOR, modality="ir", conf=0.25, iou=0.7)
+    for modality in (None, "ir", "rgb"):  # what videos and streams ask before they start
+        with pytest.raises(UnsupportedModality, match="image pairs only"):
+            registry.require(DEFAULT_PAIR_DETECTOR, modality)
+    assert backends == {}, "nothing was loaded for a refused request"
+
+
+def test_pair_detectors_are_ready_only_with_their_own_weights(tmp_path):
+    (tmp_path / "yolov8n_mid_1024.pt").write_bytes(b"x")
+    registry = DetectorRegistry(tmp_path)
+    assert [i.key for i in registry.describe() if i.ready] == ["pair-yolov8n"]
+    with pytest.raises(WeightsMissing, match="yolo12n_mid_1024.pt"):
+        registry.detect_pair(thermal_frame(), visible_frame(), detector="pair-yolo12n", conf=0.25, iou=0.7)
+    with pytest.raises(UnknownDetector):
+        registry.detect_pair(thermal_frame(), visible_frame(), detector="nope", conf=0.25, iou=0.7)
+
+
 # ---- the Ultralytics adapter, against a stand-in for the library -------------------------------------------------
 
 
@@ -163,23 +200,23 @@ class _FakeYolo:
 
 def test_ultralytics_backend_translates_results(tmp_path):
     backend = UltralyticsBackend(tmp_path / "w.pt", "cpu", yolo_factory=_FakeYolo)
-    found = backend.predict(thermal_frame(), conf=0.3, iou=0.6)
+    found = backend.predict(thermal_frame(), conf=0.3, iou=0.6, imgsz=1024)
     assert found == [
         Detection(box=(10.0, 20.1, 30.0, 40.0), cls="Bird Droppings", conf=0.877),
         Detection(box=(1.0, 2.0, 3.0, 4.0), cls="Single Hotspot", conf=0.5),
     ]
     model = _FakeYolo.instances[-1]
     assert model.weights == str(tmp_path / "w.pt")
-    assert model.kwargs == [
-        {"imgsz": IMAGE_SIZE, "conf": 0.3, "iou": 0.6, "max_det": 300, "device": "cpu", "verbose": False}
-    ]
+    assert model.kwargs == [{"imgsz": 1024, "conf": 0.3, "iou": 0.6, "max_det": 300, "device": "cpu", "verbose": False}]
 
 
 def test_ultralytics_backend_runs_one_prediction_at_a_time(tmp_path):
     backend = UltralyticsBackend(tmp_path / "w.pt", "cpu", yolo_factory=_FakeYolo)
     threads = [
         threading.Thread(
-            target=backend.predict, args=(np.zeros((8, 8, 3), np.uint8),), kwargs={"conf": 0.1, "iou": 0.5}
+            target=backend.predict,
+            args=(np.zeros((8, 8, 3), np.uint8),),
+            kwargs={"conf": 0.1, "iou": 0.5, "imgsz": IMAGE_SIZE},
         )
         for _ in range(8)
     ]
@@ -196,7 +233,7 @@ def test_ultralytics_is_imported_only_when_a_model_is_loaded(monkeypatch, tmp_pa
     monkeypatch.setitem(sys.modules, "ultralytics", types.SimpleNamespace(YOLO=_FakeYolo))
     backend = UltralyticsBackend(tmp_path / "lazy.pt", "cpu")
     assert _FakeYolo.instances[-1].weights.endswith("lazy.pt")
-    assert len(backend.predict(thermal_frame(), conf=0.1, iou=0.5)) == 2
+    assert len(backend.predict(thermal_frame(), conf=0.1, iou=0.5, imgsz=IMAGE_SIZE)) == 2
 
 
 def test_the_default_loader_builds_an_ultralytics_backend(monkeypatch, weights_dir):

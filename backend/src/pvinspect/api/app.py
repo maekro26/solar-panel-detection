@@ -48,6 +48,8 @@ def create_app(
         # The upload limits, plus room for the multipart framing; everything else is small JSON.
         if path == "/api/v1/images":
             return settings.max_image_bytes + MIB
+        if path == "/api/v1/pairs":
+            return 2 * settings.max_image_bytes + MIB
         if path == "/api/v1/videos":
             return settings.max_video_bytes + MIB
         return MIB

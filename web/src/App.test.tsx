@@ -14,7 +14,7 @@ describe("App", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it("switches between the four inputs and keeps the options", async () => {
+  it("switches between the inputs and keeps the options", async () => {
     mockFetch(() => json(DETECTORS));
     render(<App />);
     const user = userEvent.setup();
@@ -31,6 +31,33 @@ describe("App", () => {
     await user.click(screen.getByRole("tab", { name: "Camera" }));
     expect(screen.getByRole("button", { name: "Start camera" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Camera" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("offers pair detectors on the pair tab only, and keeps its choice apart", async () => {
+    mockFetch(() => json(DETECTORS.map((d) => ({ ...d, ready: true }))));
+    render(<App />);
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: "Run detection" });
+    const names = () => screen.getAllByRole("option").map((o) => o.textContent);
+    expect(names().some((n) => n?.startsWith("Thermal + visible"))).toBe(false);
+    await user.selectOptions(screen.getByLabelText("Detector"), "dmpv-yolo12n");
+
+    await user.click(screen.getByRole("tab", { name: "Thermal + visible" }));
+    expect(names()).toEqual(["Thermal + visible · YOLOv8n", "Thermal + visible · YOLO12n"]);
+    expect(screen.getByLabelText("Detector")).toHaveValue("pair-yolov8n");
+    await user.selectOptions(screen.getByLabelText("Detector"), "pair-yolo12n");
+
+    await user.click(screen.getByRole("tab", { name: "Image" }));
+    expect(screen.getByLabelText("Detector")).toHaveValue("dmpv-yolo12n");
+    await user.click(screen.getByRole("tab", { name: "Thermal + visible" }));
+    expect(screen.getByLabelText("Detector")).toHaveValue("pair-yolo12n");
+  });
+
+  it("never starts the single-image tabs on a pair detector", async () => {
+    mockFetch(() => json(DETECTORS.map((d) => ({ ...d, ready: d.paired }))));
+    render(<App />);
+    await screen.findByRole("button", { name: "Run detection" });
+    expect(screen.getByLabelText("Detector")).toHaveValue("dmpv-yolov8n");
   });
 
   it("starts on a detector that has weights", async () => {

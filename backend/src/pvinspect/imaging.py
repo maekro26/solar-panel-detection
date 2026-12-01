@@ -7,7 +7,7 @@ from typing import Literal
 import cv2
 import numpy as np
 
-from .errors import InvalidMedia
+from .errors import InvalidMedia, PairMismatch
 from .media import SNIFF_BYTES, sniff_image
 
 Modality = Literal["ir", "rgb"]
@@ -60,6 +60,24 @@ def guess_modality(bgr: np.ndarray) -> Modality:
     h, s = hsv[..., 0], hsv[..., 1]
     greenblue = float(np.mean((s > 40) & (h >= 40) & (h <= 122)))
     return "ir" if greenblue < 0.05 and float(s.mean()) > 90 else "rgb"
+
+
+def check_pair(ir: np.ndarray, rgb: np.ndarray) -> list[str]:
+    """Refuse swapped images; return warnings about what looks doubtful."""
+    looks = guess_modality(ir), guess_modality(rgb)
+    if looks == ("rgb", "ir"):
+        raise PairMismatch("the two images look swapped: the first must be the thermal one")
+    warnings = []
+    if looks[0] == "rgb":
+        warnings.append("the thermal image does not look like the palette the model was trained on")
+    if looks[1] == "ir":
+        warnings.append("the visible image looks like a thermal one")
+    return warnings
+
+
+def stack_pair(ir: np.ndarray, rgb: np.ndarray) -> np.ndarray:
+    """The six channels the dual-branch models were trained on: thermal (BGR) then visible (BGR)."""
+    return np.concatenate([ir, rgb], axis=2)
 
 
 def recolour(bgr: np.ndarray) -> np.ndarray:

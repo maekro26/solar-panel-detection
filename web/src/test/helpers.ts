@@ -5,9 +5,11 @@ import type { Detection, DetectorInfo, FrameEvent, Options } from "../api";
 export const OPTIONS: Options = { detector: "dmpv-yolov8n", modality: "auto", conf: 0.25, iou: 0.7, show_all: false };
 
 export const DETECTORS: DetectorInfo[] = [
-  { key: "dmpv-yolov8n", label: "Drone frame · YOLOv8n", kind: "dmpv", classes: ["Single Hotspot"], modalities: ["ir", "rgb"], ready: true },
-  { key: "dmpv-yolo12n", label: "Drone frame · YOLO12n", kind: "dmpv", classes: ["Single Hotspot"], modalities: [], ready: false },
-  { key: "closeup-yolov8n", label: "Close-up photo · YOLOv8n", kind: "closeup", classes: ["dusty"], modalities: ["rgb"], ready: true },
+  { key: "dmpv-yolov8n", label: "Drone frame · YOLOv8n", kind: "dmpv", classes: ["Single Hotspot"], modalities: ["ir", "rgb"], paired: false, ready: true },
+  { key: "dmpv-yolo12n", label: "Drone frame · YOLO12n", kind: "dmpv", classes: ["Single Hotspot"], modalities: [], paired: false, ready: false },
+  { key: "closeup-yolov8n", label: "Close-up photo · YOLOv8n", kind: "closeup", classes: ["dusty"], modalities: ["rgb"], paired: false, ready: true },
+  { key: "pair-yolov8n", label: "Thermal + visible · YOLOv8n", kind: "dmpv", classes: ["Single Hotspot"], modalities: [], paired: true, ready: true },
+  { key: "pair-yolo12n", label: "Thermal + visible · YOLO12n", kind: "dmpv", classes: ["Single Hotspot"], modalities: [], paired: true, ready: false },
 ];
 
 export const HOTSPOT: Detection = { box: [10, 20, 50, 80], cls: "Single Hotspot", conf: 0.9, track_id: 1 };
