@@ -108,6 +108,7 @@ export interface PlayedSummary {
   frames_read: number;
   frames_processed: number;
   behind_s: number; // how far playback fell behind real time at worst
+  cut_short: boolean; // longer than the server plays
   modality: Modality | null;
   recoloured: boolean;
   classes: ClassSummary[];

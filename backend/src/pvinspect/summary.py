@@ -1,12 +1,13 @@
 """What a video showed, class by class: the totals of a processed video or of one played live."""
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from pydantic import BaseModel
 
 from .detection import Detection
-from .tracking import Tracker
+from .tracking import Track
 
 
 class ClassSummary(BaseModel):
@@ -54,30 +55,43 @@ class ClassCounter:
             tally.frames += 1
             tally.max_at_once = max(tally.max_at_once, n)
 
-    def classes(self, tracker: Tracker, min_hits: int) -> list[ClassSummary]:
-        counted = [t for t in tracker.tracks if t.hits >= min_hits]
+    def classes(self, log: "TrackLog") -> list[ClassSummary]:
         return [
             ClassSummary(
                 cls=cls,
                 frames=tally.frames,
                 max_at_once=tally.max_at_once,
-                unique=sum(t.cls == cls for t in counted),
+                unique=log.unique[cls],
                 mean_conf=round(tally.conf / tally.count, 3),
             )
             for cls, tally in sorted(self._tallies.items())
         ]
 
 
-def track_summaries(tracker: Tracker, min_hits: int, fps: float) -> list[TrackSummary]:
-    return [
-        TrackSummary(
-            id=t.id,
-            cls=t.cls,
-            first_s=round(t.first / fps, 2),
-            last_s=round(t.last / fps, 2),
-            hits=t.hits,
-            max_conf=round(max(t.confs), 3),
-        )
-        for t in sorted(tracker.tracks, key=lambda t: t.first)
-        if t.hits >= min_hits
-    ]
+class TrackLog:
+    """The finished tracks with enough sightings. All are counted; `limit` bounds how many are kept to be listed."""
+
+    def __init__(self, min_hits: int, limit: int | None = None):
+        self.min_hits, self.limit = min_hits, limit
+        self.unique: Counter[str] = Counter()
+        self._kept: list[Track] = []
+
+    def add(self, track: Track) -> None:
+        if track.hits < self.min_hits:
+            return
+        self.unique[track.cls] += 1
+        if self.limit is None or len(self._kept) < self.limit:
+            self._kept.append(track)
+
+    def summaries(self, fps: float) -> list[TrackSummary]:
+        return [
+            TrackSummary(
+                id=t.id,
+                cls=t.cls,
+                first_s=round(t.first / fps, 2),
+                last_s=round(t.last / fps, 2),
+                hits=t.hits,
+                max_conf=round(t.max_conf, 3),
+            )
+            for t in sorted(self._kept, key=lambda t: t.first)
+        ]

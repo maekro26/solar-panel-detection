@@ -303,7 +303,7 @@ async def play_video(services: Svc, file: UploadFile, options: OptionsJson = "{}
 
 @router.get("/streams")
 def list_streams(services: Svc) -> list[StreamInfo]:
-    return [session.info() for session in services.streams.list()]
+    return [session.info(detail=False) for session in services.streams.list()]
 
 
 @router.get("/streams/{stream_id}")

@@ -221,6 +221,11 @@ export function VideoTab(props: {
               Detected on {summary.frames_processed} of {summary.frames_read} frames ({summary.played_s.toFixed(1)} s played)
               {summary.recoloured ? " · grayscale, recoloured for the model" : ""}
             </p>
+            {summary.cut_short && (
+              <p className="warning" role="status">
+                The video is longer than this server plays. The rest was not searched.
+              </p>
+            )}
             {summary.behind_s >= 1 && (
               <p className="warning" role="status">
                 The server could not decode this video at its own speed: playback fell {summary.behind_s.toFixed(1)} s behind.

@@ -390,6 +390,26 @@ def test_a_doubtful_pair_is_detected_with_a_warning(client, frames, words):
     assert [words in w for w in response.json()["warnings"]] == [True]
 
 
+@pytest.mark.parametrize("which", ["ir", "rgb", "both"])
+@pytest.mark.parametrize("align", ["auto", "off"])
+def test_a_thin_picture_is_refused_before_it_is_blown_up(client, backends, monkeypatch, which, align):
+    thin = np.zeros((6000, 1, 3), np.uint8)
+    assert len(png(thin)) < 1000, "a few hundred bytes on the wire"
+    monkeypatch.setattr(cv2, "warpAffine", lambda *_, **__: pytest.fail("it was scaled"))
+    files = pair(ir=thin if which != "rgb" else None, rgb=thin if which != "ir" else None)
+    files["ir"] = ("ir.png", png(thin if which != "rgb" else thermal_frame()), "image/png")
+    response = client.post("/api/v1/pairs", files=files, data={"options": json.dumps({"align": align})})
+    assert response.status_code == 422
+    assert "1x6000" in response.json()["detail"] and "at least 64 pixels" in response.json()["detail"]
+    assert backends == {}
+
+
+def test_a_thin_visible_picture_alone_is_harmless(client, backends):
+    response = client.post("/api/v1/pairs", files=visible_alone(np.zeros((6000, 1, 3), np.uint8)))
+    assert response.status_code == 200
+    assert max(backends["yolov8n_rgb"].calls[0]["shape"]) <= 1920
+
+
 def test_a_recoloured_photo_is_refused_as_a_thermal_image(client, backends):
     photo = as_visible(scene())
     fake = cv2.applyColorMap(cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY), cv2.COLORMAP_INFERNO)

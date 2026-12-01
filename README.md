@@ -81,8 +81,8 @@ first to be sure.
 
 `PV_WEIGHTS_DIR`, `PV_DEVICE` (`auto`, `cpu`, `cuda`, `mps`), `PV_API_KEY`, `PV_MAX_IMAGE_BYTES`, `PV_MAX_VIDEO_BYTES`,
 `PV_MAX_STREAMS`, `PV_STREAM_SCHEMES`, `PV_STREAM_ALLOWED_HOSTS`, `PV_STREAM_ALLOW_PRIVATE`, `PV_STREAM_MAX_FPS`,
-`PV_VIDEO_MAX_FPS` (detections per second of a video played live, 25); the full list with defaults is
-`backend/src/pvinspect/config.py`.
+`PV_VIDEO_MAX_FPS` (detections per second of a video played live, 25), `PV_MAX_PLAY_SECONDS` (such a video is ended
+after this long, 1800); the full list with defaults is `backend/src/pvinspect/config.py`.
 
 Security notes: uploads are checked by file signature before a decoder sees them; stream URLs are limited to the
 listed schemes, never link-local addresses, and FFmpeg may not open local files for them; set

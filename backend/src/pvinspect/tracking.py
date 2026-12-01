@@ -1,6 +1,6 @@
 """Tracking across frames, so a defect seen in many frames is counted once."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -33,18 +33,26 @@ class Track:
     last: int
     vel: np.ndarray = field(default_factory=lambda: np.zeros(2))
     hits: int = 1
-    confs: list[float] = field(default_factory=list)
+    max_conf: float = 0.0
 
 
 class Tracker:
     """Small per-class IoU tracker with constant-velocity prediction. Approximate: no camera-motion compensation, so a
     fast pan can split one defect into several tracks.
 
-    `retain=False` forgets tracks once they are older than max_gap; use it on endless streams."""
+    `retain=False` forgets tracks once they are older than max_gap; use it on anything that can be long. `on_forget`
+    sees each of them go."""
 
-    def __init__(self, max_gap: int = 10, iou_thr: float = 0.2, *, retain: bool = True):
+    def __init__(
+        self,
+        max_gap: int = 10,
+        iou_thr: float = 0.2,
+        *,
+        retain: bool = True,
+        on_forget: Callable[[Track], None] | None = None,
+    ):
         self.tracks: list[Track] = []
-        self.max_gap, self.iou_thr, self.retain = max_gap, iou_thr, retain
+        self.max_gap, self.iou_thr, self.retain, self.on_forget = max_gap, iou_thr, retain, on_forget
         self._next_id = 1
 
     def update(self, frame: int, dets: Sequence[Detection]) -> list[int]:
@@ -52,6 +60,10 @@ class Tracker:
         ids = [0] * len(dets)
         live = [t for t in self.tracks if frame - t.last <= self.max_gap]
         if not self.retain:
+            if self.on_forget is not None:
+                for track in self.tracks:
+                    if frame - track.last > self.max_gap:
+                        self.on_forget(track)
             self.tracks = live
         for cls in sorted({d.cls for d in dets}):
             mine = [i for i, d in enumerate(dets) if d.cls == cls]
@@ -68,12 +80,12 @@ class Tracker:
                     track.vel = 0.5 * track.vel + 0.5 * step
                     track.box, track.last = box, frame
                     track.hits += 1
-                    track.confs.append(det.conf)
+                    track.max_conf = max(track.max_conf, det.conf)
                     ids[mine[b]] = track.id
             for i in mine:
                 if not ids[i]:
                     track = Track(
-                        self._next_id, cls, np.asarray(dets[i].box, float), frame, frame, confs=[dets[i].conf]
+                        self._next_id, cls, np.asarray(dets[i].box, float), frame, frame, max_conf=dets[i].conf
                     )
                     self._next_id += 1
                     self.tracks.append(track)

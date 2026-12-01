@@ -26,7 +26,9 @@ MIN_MARGIN = 0.02  # below: refused
 SURE_MARGIN = 0.05  # below: used, with a warning
 MAX_ANISOTROPY, MAX_ROTATION = 1.05, 4.0  # what two cameras side by side can plausibly differ by
 REGISTERED_WITHIN = 0.01  # of the visible width: a pair this close to lying exactly on top counts as registered
-MIN_SIDE = 64
+# Everything below works at a fixed width, so a thin image would be blown up without limit: a PNG of 1x60000 pixels is
+# 300 bytes and would become 640x38400000. No camera makes such pictures.
+MIN_SIDE, MAX_ASPECT = 64, 4.0
 # A thermal picture of its own shares some edges with the visible one, but not its fine detail. On 721 real DM-PV pairs
 # the two figures below stay under 0.49 and 0.44; recoloured photos reach 0.6 to 0.9.
 COPIED_EDGES, COPIED_DETAIL = 0.6, 0.53
@@ -45,7 +47,7 @@ class Alignment:
 
 def align(ir: np.ndarray, rgb: np.ndarray) -> Alignment | None:
     """None when no placement can be trusted."""
-    if min(*ir.shape[:2], *rgb.shape[:2]) < MIN_SIDE:
+    if not (usable_shape(ir) and usable_shape(rgb)):
         return None
     thermal, visible = (cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) for image in (ir, rgb))
     if not (thermal.std() > 1 and visible.std() > 1):
@@ -67,12 +69,20 @@ def align(ir: np.ndarray, rgb: np.ndarray) -> Alignment | None:
     return Alignment(matrix, round(float(score), 3), round(float(margin), 3))
 
 
+def usable_shape(image: np.ndarray) -> bool:
+    """Large enough to compare, and not so thin that scaling it to a fixed width would explode."""
+    short, long = sorted(image.shape[:2])
+    return short >= MIN_SIDE and long <= MAX_ASPECT * short
+
+
 def made_from_visible(ir: np.ndarray, rgb: np.ndarray, matrix: np.ndarray) -> bool:
     """Whether the thermal image looks computed from the visible one (a colour map put on a photo), given where it lies.
 
     Such a picture holds no temperatures, and the models read bright paint as heat. Catches recolouring, inversion,
     contrast changes, blur and recompression; not every possible trick. Thermal images with visible edges mixed in by
     the camera (MSX) look the same to it."""
+    if not (usable_shape(ir) and usable_shape(rgb)):
+        return False
     scale = FINE_WIDTH / rgb.shape[1]
     visible = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
     visible = cv2.resize(visible, (FINE_WIDTH, max(1, round(rgb.shape[0] * scale))), interpolation=cv2.INTER_AREA)

@@ -29,13 +29,14 @@ from .errors import CapacityExceeded, NotFound, PVError, SourceError
 from .imaging import Modality, decode_image, encode_jpeg, fit_within
 from .pipeline import FramePipeline, PipelineOptions
 from .sources import FrameSource, OpenCVSource, Resolver, redact_url, resolve_host, validate_stream_url
-from .summary import ClassCounter, ClassSummary, TrackSummary, track_summaries
+from .summary import ClassCounter, ClassSummary, TrackLog, TrackSummary
 from .tracking import Tracker
 
 logger = logging.getLogger(__name__)
 
 _END = object()
 STOP_TIMEOUT_S = 15.0
+MAX_LISTED_TRACKS = 1000  # of a video played live; all are counted
 VIEWER_TIMEOUT_S = 5.0  # a video waits this long for somebody to watch before it starts
 
 StreamKind = Literal["pull", "push", "file"]
@@ -162,10 +163,11 @@ class PlayedSummary(BaseModel):
     frames_read: int
     frames_processed: int
     behind_s: float  # how far playback fell behind real time at worst
+    cut_short: bool  # it was longer than this service plays (PV_MAX_PLAY_SECONDS)
     modality: Modality | None
     recoloured: bool
     classes: list[ClassSummary]
-    tracks: list[TrackSummary]
+    tracks: list[TrackSummary]  # the first MAX_LISTED_TRACKS
 
 
 class StreamInfo(BaseModel):
@@ -214,7 +216,7 @@ class StreamSession:
         self.duration_s: float | None = None
         self.summary: PlayedSummary | None = None
 
-    def info(self) -> StreamInfo:
+    def info(self, *, detail: bool = True) -> StreamInfo:
         return StreamInfo(
             id=self.id,
             kind=self.kind,
@@ -231,7 +233,7 @@ class StreamSession:
             last_frame_at=self.last_frame_at,
             viewers=self.broadcaster.subscribers,
             duration_s=self.duration_s,
-            summary=self.summary,
+            summary=self.summary if detail else None,
         )
 
     @property
@@ -330,8 +332,9 @@ class StreamSession:
     async def _finished(self) -> None:
         """After the last frame, before viewers are told."""
 
-    async def _pace(self, number: int) -> None:
-        """Called with each frame read, before it is offered for detection."""
+    async def _pace(self, number: int) -> bool:
+        """Called with each frame read, before it is offered for detection. False: that is enough, stop reading."""
+        return True
 
     def _prepare(self, bgr: np.ndarray) -> np.ndarray:
         return bgr
@@ -357,7 +360,8 @@ class StreamSession:
                     if frame is None:
                         break
                     number = self.frames_in
-                    await self._pace(number)
+                    if not await self._pace(number):
+                        break
                     self.frames_in += 1
                     newest[:] = [(number, frame)]
                     wake.set()
@@ -400,11 +404,12 @@ class FileSession(StreamSession):
     """An uploaded video played as if it were live: each frame at its time, detection on the newest one. Frames the
     model has no time for are skipped, so what is shown stays at the video's own speed."""
 
-    def __init__(self, *, folder: Path, options: FileOptions, tracker: Tracker, **rest: Any):
+    def __init__(self, *, folder: Path, tracker: Tracker, log: TrackLog, **rest: Any):
         super().__init__(kind="file", source=None, **rest)
-        self._folder, self._options, self._tracker = folder, options, tracker
+        self._folder, self._tracker, self._log = folder, tracker, log
         self._counter = ClassCounter()
         self._fps, self._started, self._behind = 25.0, 0.0, 0.0
+        self._cut_short = False
         self._first_shown = asyncio.Event()
 
     @property
@@ -447,20 +452,28 @@ class FileSession(StreamSession):
                 self._started = time.monotonic()
                 self._first_shown.set()
 
-    async def _pace(self, number: int) -> None:
+    async def _pace(self, number: int) -> bool:
         if number == 0:
-            return
+            return True
         # The clock starts with the first picture: loading the model takes seconds, and the video must not run away.
         await _either(self._first_shown, self._stop)
+        # Neither the frame rate nor the length a file declares is to be trusted: the position and the clock both count.
+        limit, played = self._settings.max_play_seconds, time.monotonic() - self._started
+        if number / self._fps >= limit or played >= limit:
+            self._cut_short = True
+            return False
         ahead = self._started + number / self._fps - time.monotonic()
         if ahead > 0:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), ahead)
         else:
             self._behind = max(self._behind, -ahead)
+        return True
 
     async def _finished(self) -> None:
         await asyncio.to_thread(self.discard)  # the upload is not kept once it has been played
+        for track in self._tracker.tracks:  # those still in sight at the end
+            self._log.add(track)
         if self.frames_processed:
             self.summary = PlayedSummary(
                 fps=round(self._fps, 3),
@@ -469,10 +482,11 @@ class FileSession(StreamSession):
                 frames_read=self.frames_in,
                 frames_processed=self.frames_processed,
                 behind_s=round(self._behind, 2),
+                cut_short=self._cut_short,
                 modality=self._pipeline.modality,
                 recoloured=bool(self._pipeline.recoloured),
-                classes=self._counter.classes(self._tracker, self._options.min_hits),
-                tracks=track_summaries(self._tracker, self._options.min_hits, self._fps),
+                classes=self._counter.classes(self._log),
+                tracks=self._log.summaries(self._fps),
             )
 
     async def stop(self) -> None:
@@ -522,11 +536,12 @@ class StreamManager:
         self._reserve(options)
         common = self._common("file", name)
         folder = self._settings.work_dir / "streams" / common["stream_id"]
-        tracker = Tracker()  # the tracks are the totals at the end; a file has one
+        log = TrackLog(options.min_hits, MAX_LISTED_TRACKS)
+        tracker = Tracker(retain=False, on_forget=log.add)  # a long video must not grow with every track it shows
         session = FileSession(
             folder=folder,
-            options=options,
             tracker=tracker,
+            log=log,
             opener=lambda: self._file_factory(folder / "input"),
             pipeline=FramePipeline(self._registry, options, tracker=tracker),
             **common,

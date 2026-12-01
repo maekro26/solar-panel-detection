@@ -58,6 +58,7 @@ const SUMMARY: PlayedSummary = {
   frames_read: 372,
   frames_processed: 300,
   behind_s: 0.02,
+  cut_short: false,
   modality: "ir",
   recoloured: false,
   classes: [{ cls: "Single Hotspot", frames: 250, max_at_once: 3, unique: 4, mean_conf: 0.812 }],
@@ -130,6 +131,13 @@ describe("VideoTab, playing live", () => {
     expect(screen.getByRole("status")).toHaveTextContent("fell 3.4 s behind");
     expect(screen.getByText(/grayscale, recoloured/)).toBeInTheDocument();
     expect(screen.getByText("No defects detected.")).toBeInTheDocument();
+  });
+
+  it("says when only the first part was searched", async () => {
+    await play();
+    await screen.findByAltText("video with detections");
+    await tell({ type: "end", state: "ended", error: null, summary: { ...SUMMARY, cut_short: true } });
+    expect(screen.getByRole("status")).toHaveTextContent("The rest was not searched");
   });
 
   it("can be stopped half way and still shows the totals so far", async () => {

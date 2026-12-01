@@ -146,6 +146,50 @@ async def test_the_frame_rate_cap_is_the_videos_own_setting(play):
     assert session.frames_processed <= 11, "0.4 s at no more than 20 a second"
 
 
+@pytest.mark.parametrize("frame_count", [None, 0, 5])
+async def test_a_video_longer_than_allowed_is_ended_whatever_length_it_declares(play, frame_count):
+    source = FakeSource([thermal_frame()] * 500, fps=100, frame_count=frame_count)
+    started = time.monotonic()
+    session = await played(play(source, max_play_seconds=0.3))
+    assert time.monotonic() - started < 1.5
+    assert session.state == StreamState.ended and session.summary.cut_short
+    assert session.frames_in <= 31 and session.summary.frames_processed >= 1
+
+
+async def test_a_video_that_declares_a_huge_frame_rate_and_decodes_slowly_is_ended_by_the_clock(play):
+    session = await played(play(FakeSource([thermal_frame()] * 5000, fps=240, delay=0.02), max_play_seconds=0.3))
+    assert session.summary.cut_short and session.frames_in < 72, "the position alone would allow 72 frames"
+
+
+async def test_a_video_within_the_limit_is_not_cut(play):
+    session = await played(play(FakeSource([thermal_frame()] * 20, fps=100), max_play_seconds=5))
+    assert not session.summary.cut_short and session.frames_in == 20
+
+
+async def test_the_tracks_of_a_long_video_do_not_pile_up(play, weights_dir, monkeypatch):
+    """Something new in every frame: all of it is counted, little of it is kept."""
+    monkeypatch.setattr(streams, "MAX_LISTED_TRACKS", 5)
+
+    def always_new(frame, call):
+        x = 45.0 * (call % 3)
+        return [Detection(box=(x, 10.0, x + 40.0, 50.0), cls="Single Hotspot", conf=0.9)]
+
+    registry = DetectorRegistry(weights_dir, loader=lambda path: FakeBackend(path, always_new))
+    session = play(FakeSource([thermal_frame()] * 120, fps=400), registry_=registry, options=FileOptions(min_hits=1))
+    session._opened_ = session._opened
+
+    async def opened(source):
+        await session._opened_(source)
+        session._tracker.max_gap = 1
+
+    session._opened = opened
+    await played(session)
+    (only,) = session.summary.classes
+    assert only.unique == session.frames_processed > 20
+    assert len(session.summary.tracks) == 5
+    assert len(session._tracker.tracks) <= 4, "what is out of sight is forgotten"
+
+
 async def test_a_video_that_decodes_too_slowly_says_how_far_it_fell_behind(play):
     session = await played(play(FakeSource([thermal_frame()] * 10, fps=100, delay=0.03)))
     assert session.summary.behind_s > 0.1
@@ -330,6 +374,8 @@ def test_an_uploaded_video_is_watched_like_a_stream(client, tmp_path, settings):
     assert message["summary"]["duration_s"] == pytest.approx(0.8)
     assert [c["cls"] for c in message["summary"]["classes"]] == ["Single Hotspot"]
 
+    (listed,) = client.get("/api/v1/streams").json()
+    assert listed["id"] == info["id"] and listed["summary"] is None, "a listing does not carry everyone's totals"
     again = client.get(f"/api/v1/streams/{info['id']}").json()
     assert again["summary"] == message["summary"], "the totals stay until the stream is removed"
     assert list((settings.work_dir / "streams").iterdir()) == []

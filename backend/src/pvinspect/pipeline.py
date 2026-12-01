@@ -7,7 +7,17 @@ import cv2
 import numpy as np
 from pydantic import BaseModel, Field
 
-from .alignment import Alignment, align, corners, is_registered, made_from_visible, transform
+from .alignment import (
+    MAX_ASPECT,
+    MIN_SIDE,
+    Alignment,
+    align,
+    corners,
+    is_registered,
+    made_from_visible,
+    transform,
+    usable_shape,
+)
 from .detection import (
     DEFAULT_DETECTOR,
     DEFAULT_PAIR_DETECTOR,
@@ -67,6 +77,12 @@ def process_pair(
 ) -> PairResult:
     """A thermal and a visible image of one scene in, boxes out. The thermal one is laid onto the visible one first."""
     registry.require_pair(options.detector)  # aligning takes a second: fail before it
+    for name, image in (("thermal", ir), ("visible", rgb)):  # before anything scales it
+        if not usable_shape(image):
+            raise PairMismatch(
+                f"the {name} image is {image.shape[1]}x{image.shape[0]}: a pair needs at least {MIN_SIDE} pixels on "
+                f"each side, and no side more than {MAX_ASPECT:.0f} times the other"
+            )
     warnings = check_pair(ir, rgb)
     same_size = ir.shape[:2] == rgb.shape[:2]
     sizes = f"the thermal image is {ir.shape[1]}x{ir.shape[0]} and the visible one {rgb.shape[1]}x{rgb.shape[0]}"

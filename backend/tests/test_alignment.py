@@ -68,6 +68,45 @@ def test_pictures_without_structure_are_refused(side):
     assert align(thermal, visible) is None
 
 
+THIN = [(1, 400), (400, 1), (1, 1), (63, 63), (64, 257), (257, 64), (64, 2000)]
+
+
+@pytest.mark.parametrize(("width", "height"), THIN)
+def test_thin_pictures_are_dropped_before_they_are_scaled_up(monkeypatch, width, height):
+    """Scaled to a fixed width, a few hundred bytes of 1x60000 pixels would need 25 GB."""
+
+    def scaled(*_, **__):
+        pytest.fail("a thin picture was scaled")
+
+    for name in ("resize", "warpAffine", "matchTemplate"):
+        monkeypatch.setattr(cv2, name, scaled)
+    thin, good = np.zeros((height, width, 3), np.uint8), np.zeros((480, 640, 3), np.uint8)
+    for ir, rgb in ((thin, good), (good, thin), (thin, thin)):
+        assert align(ir, rgb) is None
+        assert not made_from_visible(ir, rgb, np.eye(2, 3))
+
+
+def test_the_shapes_cameras_make_are_usable():
+    for width, height in ((640, 512), (160, 120), (4000, 3000), (1080, 1920), (8064, 3040), (64, 64), (64, 256)):
+        assert alignment.usable_shape(np.empty((height, width, 3), np.uint8))
+
+
+def test_working_pictures_stay_small_for_every_usable_shape(monkeypatch):
+    sizes, real = [], cv2.resize
+
+    def spy(image, size, **kwargs):
+        sizes.append(size[0] * size[1])
+        return real(image, size, **kwargs)
+
+    monkeypatch.setattr(cv2, "resize", spy)
+    rng = np.random.default_rng(0)
+    for width, height in ((64, 256), (256, 64), (64, 64)):
+        picture = rng.integers(0, 255, (height, width, 3), np.uint8)
+        made_from_visible(picture, picture[::-1].copy(), np.eye(2, 3))
+        align(picture, picture[::-1].copy())
+    assert max(sizes) <= 640 * 2560
+
+
 def test_tiny_pictures_are_refused():
     assert align(cv2.resize(as_thermal(heat()), (60, 45)), as_visible(scene())) is None
 
@@ -78,7 +117,7 @@ def test_a_thermal_view_much_smaller_than_supported_is_refused():
 
 
 def test_a_thermal_picture_far_too_tall_for_the_visible_one_is_refused():
-    assert align(as_thermal(heat(100, 900)), as_visible(scene())) is None
+    assert align(as_thermal(heat(110, 440)), as_visible(scene())) is None
 
 
 @pytest.mark.parametrize(

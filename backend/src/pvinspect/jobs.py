@@ -22,7 +22,7 @@ from .errors import CapacityExceeded, EncoderError, InvalidMedia, NotFound, PVEr
 from .imaging import Modality, draw_boxes, fit_within
 from .pipeline import FramePipeline, PipelineOptions, caption
 from .sources import FrameSource, OpenCVSource
-from .summary import ClassCounter, ClassSummary, TrackSummary, track_summaries
+from .summary import ClassCounter, ClassSummary, TrackLog, TrackSummary
 from .tracking import Tracker
 
 logger = logging.getLogger(__name__)
@@ -155,6 +155,9 @@ def process_video(
     if not annotated:
         out_path.unlink(missing_ok=True)
 
+    log = TrackLog(options.min_hits)
+    for track in tracker.tracks:
+        log.add(track)
     assert pipeline.modality is not None and pipeline.recoloured is not None  # set by the first processed frame
     return VideoResult(
         width=size[0],
@@ -167,8 +170,8 @@ def process_video(
         frames_read=read,
         frames_processed=len(frames),
         duration_s=round(read / fps, 3),
-        classes=counter.classes(tracker, options.min_hits),
-        tracks=track_summaries(tracker, options.min_hits, fps),
+        classes=counter.classes(log),
+        tracks=log.summaries(fps),
         frames=frames,
         annotated=annotated,
         warnings=warnings,
