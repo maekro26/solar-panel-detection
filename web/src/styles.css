@@ -142,8 +142,11 @@ select {
   background: var(--bg);
 }
 
-input[type="file"] {
+input[type="file"],
+select,
+input[type="range"] {
   max-width: 100%;
+  min-width: 0;
 }
 
 button {
@@ -170,6 +173,7 @@ fieldset.options {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
   margin: 0;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -209,6 +213,14 @@ main video {
 .overlay text {
   font-family: inherit;
   font-weight: 600;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 12px;
+  align-items: start;
+  justify-items: start;
 }
 
 table {

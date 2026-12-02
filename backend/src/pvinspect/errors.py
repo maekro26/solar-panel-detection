@@ -25,6 +25,12 @@ class UnsupportedModality(PVError):
     status = 422
 
 
+class PairMismatch(PVError):
+    """The two images cannot be used as a thermal + visible pair of one scene."""
+
+    status = 422
+
+
 class WeightsMissing(PVError):
     """The detector exists but its weights file is not in the weights directory."""
 

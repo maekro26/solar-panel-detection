@@ -77,6 +77,35 @@ jobs:
           path: web/coverage/lcov.info
           if-no-files-found: ignore
 
+  training:
+    name: Training (lint, tests, coverage)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: training
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install what OpenCV needs
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+      - uses: astral-sh/setup-uv@v10.3.3 # this action publishes no floating major tag
+        with:
+          enable-cache: true
+          cache-dependency-glob: training/uv.lock
+      - name: Install dependencies (CPU PyTorch; the tests train tiny networks for real)
+        run: uv sync --frozen --extra cpu
+      - name: Lint
+        run: |
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+      - name: Tests (fails under 80 % coverage, see pyproject.toml)
+        run: uv run pytest --cov --cov-report=term-missing --cov-report=xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: training-coverage
+          path: training/coverage.xml
+          if-no-files-found: ignore
+
   images:
     name: Image (${{ matrix.service }})
     needs: [backend, web]

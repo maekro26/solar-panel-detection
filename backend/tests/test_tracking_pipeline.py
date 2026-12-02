@@ -35,7 +35,7 @@ def test_a_box_that_stays_keeps_its_id():
     assert tracker.update(1, [det(11, 10, 51, 50, conf=0.7)]) == [1]
     (track,) = tracker.tracks
     assert track.hits == 2
-    assert track.confs == [0.9, 0.7]
+    assert track.max_conf == 0.9
     assert (track.first, track.last) == (0, 1)
 
 
@@ -70,11 +70,14 @@ def test_a_track_not_seen_for_too_long_is_not_resumed():
 
 
 def test_without_retain_stale_tracks_are_forgotten():
-    tracker = Tracker(max_gap=3, retain=False)
+    forgotten = []
+    tracker = Tracker(max_gap=3, retain=False, on_forget=forgotten.append)
     for frame in range(0, 100, 5):
         tracker.update(frame, [det(0, 0, 30, 30)])
     assert len(tracker.tracks) <= 2
     assert tracker.tracks[-1].id == 20, "ids keep counting even though old tracks are dropped"
+    gone_or_here = [t.id for t in forgotten] + [t.id for t in tracker.tracks]
+    assert sorted(gone_or_here) == list(range(1, 21)), "each track is reported once when it goes"
 
 
 def test_update_with_nothing_detected():

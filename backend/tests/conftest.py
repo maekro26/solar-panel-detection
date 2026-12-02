@@ -29,9 +29,10 @@ class FakeBackend:
     def __init__(self, path: Path, detections: Sequence[Detection] | DetectionsFn = DEFAULT_DETECTIONS):
         self.path, self.detections, self.calls = path, detections, []
 
-    def predict(self, bgr: np.ndarray, *, conf: float, iou: float) -> list[Detection]:
-        self.calls.append({"shape": bgr.shape, "conf": conf, "iou": iou})
-        found = self.detections(bgr, len(self.calls) - 1) if callable(self.detections) else self.detections
+    def predict(self, image: np.ndarray, *, conf: float, iou: float, imgsz: int) -> list[Detection]:
+        self.calls.append({"shape": image.shape, "conf": conf, "iou": iou, "imgsz": imgsz})
+        self.image = image
+        found = self.detections(image, len(self.calls) - 1) if callable(self.detections) else self.detections
         return [d.model_copy() for d in found if d.conf >= conf]
 
 
@@ -84,6 +85,45 @@ def visible_frame(w: int = 160, h: int = 120) -> np.ndarray:
     return frame
 
 
+def scene(w: int = 640, h: int = 480, seed: int = 0, tones: int = 0) -> np.ndarray:
+    """An irregular gray scene (tables of different sizes, roads): something that fits itself in one place only.
+    `tones` changes how bright each thing is, not where it is."""
+    where, how = np.random.default_rng(seed), np.random.default_rng([seed, tones])
+    gray = np.full((h, w), 90, np.uint8)
+    for _ in range(40):
+        x, y = int(where.integers(0, w)), int(where.integers(0, h))
+        bw, bh = int(where.integers(w // 30, w // 6)), int(where.integers(h // 30, h // 6))
+        cv2.rectangle(gray, (x, y), (x + bw, y + bh), int(how.integers(20, 235)), -1)
+    return gray
+
+
+def heat(w: int = 640, h: int = 480, seed: int = 0) -> np.ndarray:
+    """The same scene by temperature: the same things in the same places, as warm as they happen to be."""
+    return scene(w, h, seed, tones=1)
+
+
+def as_visible(gray: np.ndarray) -> np.ndarray:
+    """A bluish-green picture of the scene, with fine detail (grass, cell lines) that heat does not show."""
+    h, w = gray.shape
+    grain = np.random.default_rng(7).integers(-25, 26, (h, w))
+    grain[::6] += 30
+    grain[:, ::6] += 30
+    gray = np.clip(gray.astype(int) + grain, 0, 255).astype(np.uint8)
+    return cv2.merge([gray, cv2.add(gray // 2, 60), gray // 3])
+
+
+def as_thermal(gray: np.ndarray) -> np.ndarray:
+    """A false-colour thermal picture: soft, with its own noise."""
+    noise = np.random.default_rng(8).normal(0, 2, gray.shape)
+    soft = cv2.GaussianBlur(gray, (0, 0), 1.5) * 0.6 + 60 + noise
+    return cv2.applyColorMap(np.clip(soft, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
+
+
+def thermal_view(gray: np.ndarray, matrix: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """What a thermal camera sees when `matrix` (2x3) takes its pixels to the scene's."""
+    return as_thermal(cv2.warpAffine(gray, matrix, size, flags=cv2.INTER_AREA | cv2.WARP_INVERSE_MAP))
+
+
 def jpeg(bgr: np.ndarray) -> bytes:
     ok, buf = cv2.imencode(".jpg", bgr)
     assert ok
@@ -131,7 +171,7 @@ def weights_dir(tmp_path: Path) -> Path:
     directory = tmp_path / "weights"
     directory.mkdir()
     for spec in SPECS:
-        for name in spec.weights.values():
+        for name in [*spec.weights.values(), *([spec.pair] if spec.pair else [])]:
             (directory / f"{name}.pt").write_bytes(b"not a real model")
     return directory
 

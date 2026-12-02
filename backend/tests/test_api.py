@@ -3,6 +3,8 @@
 import json
 import threading
 
+import cv2
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from starlette.applications import Starlette
@@ -10,6 +12,7 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocketDisconnect
 
+from pvinspect import alignment, pipeline
 from pvinspect.api import create_app
 from pvinspect.api.limits import BodyLimitMiddleware
 from pvinspect.config import MIB
@@ -18,7 +21,22 @@ from pvinspect.encoder import ffmpeg_path
 from pvinspect.imaging import decode_image
 from pvinspect.streams import StreamManager
 
-from .conftest import FakeSource, gray_frame, jpeg, png, thermal_frame, visible_frame, wait_until, write_video
+from .conftest import (
+    FakeBackend,
+    FakeSource,
+    as_thermal,
+    as_visible,
+    gray_frame,
+    heat,
+    jpeg,
+    png,
+    scene,
+    thermal_frame,
+    thermal_view,
+    visible_frame,
+    wait_until,
+    write_video,
+)
 
 URL = "rtsp://203.0.113.7:8554/drone1"
 needs_ffmpeg = pytest.mark.skipif(ffmpeg_path() is None, reason="ffmpeg is not installed")
@@ -54,7 +72,7 @@ def make_client(settings, registry):
 
 
 def test_healthz(client):
-    assert client.get("/healthz").json() == {"status": "ok", "version": "0.1.0", "detectors_ready": 3}
+    assert client.get("/healthz").json() == {"status": "ok", "version": "0.1.0", "detectors_ready": 5}
 
 
 def test_healthz_without_weights_still_answers(settings, tmp_path):
@@ -64,7 +82,13 @@ def test_healthz_without_weights_still_answers(settings, tmp_path):
 
 def test_detectors_are_listed(client):
     detectors = client.get("/api/v1/detectors").json()
-    assert [d["key"] for d in detectors] == ["dmpv-yolov8n", "dmpv-yolo12n", "closeup-yolov8n"]
+    assert [d["key"] for d in detectors] == [
+        "dmpv-yolov8n",
+        "dmpv-yolo12n",
+        "closeup-yolov8n",
+        "pair-yolov8n",
+        "pair-yolo12n",
+    ]
     assert detectors[0]["modalities"] == ["ir", "rgb"] and detectors[0]["ready"]
 
 
@@ -106,7 +130,7 @@ def test_image_options_are_applied(client, backends):
     body = client.post("/api/v1/images", files=image(), data={"options": json.dumps(options)}).json()
     assert body["modality"] == "rgb"
     assert body["counts"] == {"Single Hotspot": 1}, "show_all keeps the thermal class; conf 0.85 drops the 0.8 box"
-    assert backends["yolo12n_rgb"].calls == [{"shape": (120, 160, 3), "conf": 0.85, "iou": 0.5}]
+    assert backends["yolo12n_rgb"].calls == [{"shape": (120, 160, 3), "conf": 0.85, "iou": 0.5, "imgsz": 640}]
 
 
 def test_render_answers_with_the_annotated_picture(client):
@@ -175,6 +199,371 @@ def test_an_image_over_the_limit_is_refused(make_client):
     response = client.post("/api/v1/images", files=image())
     assert response.status_code == 413
     assert "the image is larger" in response.json()["detail"]
+
+
+# ---- image pairs -------------------------------------------------------------------------------------------------
+
+
+def pair(ir=None, rgb=None):
+    return {
+        "ir": ("ir.jpg", jpeg(thermal_frame() if ir is None else ir), "image/jpeg"),
+        "rgb": ("rgb.png", png(visible_frame() if rgb is None else rgb), "image/png"),
+    }
+
+
+OFF = {"options": json.dumps({"align": "off"})}
+
+
+def test_a_registered_pair_is_detected_with_the_dual_branch_model(client, backends):
+    response = client.post("/api/v1/pairs", files=pair(), data=OFF)
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["width"], body["height"], body["recoloured"], body["warnings"]) == (160, 120, False, [])
+    assert body["detector"] == "pair-yolov8n"
+    assert body["counts"] == {"Single Hotspot": 1, "Bird Droppings": 1}
+    assert body["alignment"] == {
+        "state": "off",
+        "score": None,
+        "margin": None,
+        "ir_size": [160, 120],
+        "matrix": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        "searched": [0, 0, 160, 120],
+    }
+    assert list(backends) == ["yolov8n_mid_1024"]
+    assert backends["yolov8n_mid_1024"].calls == [{"shape": (120, 160, 6), "conf": 0.25, "iou": 0.7, "imgsz": 1024}]
+
+
+def test_pair_options_are_applied(client, backends):
+    options = {"detector": "pair-yolo12n", "conf": 0.85, "iou": 0.5, "align": "off"}
+    body = client.post("/api/v1/pairs", files=pair(), data={"options": json.dumps(options)}).json()
+    assert body["counts"] == {"Single Hotspot": 1}
+    assert backends["yolo12n_mid_1024"].calls == [{"shape": (120, 160, 6), "conf": 0.85, "iou": 0.5, "imgsz": 1024}]
+
+
+def test_a_grayscale_thermal_image_in_a_pair_is_recoloured(client, backends):
+    body = client.post("/api/v1/pairs", files=pair(ir=gray_frame()), data=OFF).json()
+    assert body["recoloured"] is True
+    thermal = backends["yolov8n_mid_1024"].image[..., :3]
+    assert (thermal[..., 0] != thermal[..., 2]).any(), "the model must see the palette, not gray"
+
+
+@pytest.mark.parametrize("on", ["ir", "rgb"])
+def test_a_pair_can_be_rendered_on_either_image(client, on):
+    response = client.post(f"/api/v1/pairs?render={on}", files=pair(), data=OFF)
+    assert response.headers["content-type"] == "image/jpeg"
+    picture = decode_image(response.content)
+    assert picture.shape == (120, 160, 3)
+    source = thermal_frame() if on == "ir" else visible_frame()
+    corner = (slice(0, 8), slice(130, 160))  # away from the boxes
+    assert abs(picture[corner].astype(int) - source[corner].astype(int)).mean() < 12
+
+
+def test_without_alignment_the_sizes_must_match_even_if_scaling_would_hide_it(make_client):
+    client = make_client(max_image_side=100)
+    files = pair(ir=thermal_frame(320, 240), rgb=visible_frame(640, 480))
+    response = client.post("/api/v1/pairs", files=files, data=OFF)
+    assert response.status_code == 422
+    assert "320x240 and the visible one 640x480" in response.json()["detail"]
+    assert "must be registered first" in response.json()["detail"]
+    files = pair(ir=thermal_frame(400, 200), rgb=visible_frame(400, 200))
+    body = client.post("/api/v1/pairs", files=files, data=OFF).json()
+    assert (body["width"], body["height"]) == (100, 50)
+
+
+def rainbow(gray):
+    """A thermal picture in a palette the models do not know."""
+    return cv2.applyColorMap(cv2.GaussianBlur(gray, (0, 0), 1.5), cv2.COLORMAP_JET)
+
+
+PLACEMENT = np.array([[1.5, 0.0, 100.0], [0.0, 1.5, 70.0]])  # thermal 300x220 -> visible 640x480
+
+
+def raw_pair():
+    return pair(ir=thermal_view(heat(), PLACEMENT, (300, 220)), rgb=as_visible(scene()))
+
+
+def test_a_raw_pair_is_aligned_and_only_the_shared_part_is_searched(client, backends):
+    response = client.post("/api/v1/pairs", files=raw_pair())
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["width"], body["height"], body["warnings"]) == (640, 480, [])
+    found = body["alignment"]
+    assert found["state"] == "aligned" and found["ir_size"] == [300, 220]
+    assert np.allclose(found["matrix"], PLACEMENT, atol=4) and np.allclose(
+        np.array(found["matrix"])[:, :2], np.eye(2) * 1.5, atol=0.03
+    )
+    x1, y1, x2, y2 = found["searched"]
+    assert np.allclose([x1, y1, x2, y2], [100, 70, 550, 400], atol=5)
+    # The model saw the cut-out; its boxes come back in pixels of the whole visible image.
+    assert backends["yolov8n_mid_1024"].calls[0]["shape"] == (y2 - y1, x2 - x1, 6)
+    assert body["detections"][0]["box"] == [10.0 + x1, 10.0 + y1, 50.0 + x1, 50.0 + y1]
+
+
+def test_both_halves_of_what_the_model_sees_show_the_same_place(client, backends):
+    body = client.post("/api/v1/pairs", files=raw_pair()).json()
+    seen = backends["yolov8n_mid_1024"].image
+    thermal, visible = cv2.cvtColor(seen[..., :3], cv2.COLOR_BGR2GRAY), seen[..., 3:]
+    x1, y1, x2, y2 = body["alignment"]["searched"]
+    assert np.array_equal(visible, as_visible(scene())[y1:y2, x1:x2])
+    # The heat of that very cut-out, not of a neighbouring one.
+    inner = (slice(10, -10), slice(10, -10))
+    right, wrong = heat()[y1:y2, x1:x2], heat()[y1 + 25 : y2 + 25, x1 + 25 : x2 + 25]
+    likeness = [np.corrcoef(thermal[inner].ravel(), w[inner].ravel())[0, 1] for w in (right, wrong)]
+    assert likeness[0] > 0.9 > likeness[1] + 0.1
+
+
+def test_large_raw_pairs_are_answered_in_the_scaled_frame(make_client):
+    client = make_client(max_image_side=320)
+    body = client.post("/api/v1/pairs", files=raw_pair()).json()
+    assert (body["width"], body["height"]) == (320, 240)
+    assert np.allclose(body["alignment"]["matrix"], PLACEMENT / 2, atol=2)
+
+
+def test_a_raw_pair_is_rendered_with_the_thermal_image_laid_onto_the_visible_one(client):
+    picture = decode_image(client.post("/api/v1/pairs?render=ir", files=raw_pair()).content)
+    assert picture.shape == (480, 640, 3)
+    assert picture[:40].mean() < 5, "outside the thermal view there is nothing"
+    assert picture[100:380, 130:520].mean() > 30
+
+
+def test_a_nearly_registered_pair_keeps_the_whole_frame(client):
+    shift = np.array([[0.98, 0.0, 10.0], [0.0, 0.98, 4.0]])
+    files = pair(ir=thermal_view(heat(), shift, (640, 480)), rgb=as_visible(scene()))
+    found = client.post("/api/v1/pairs", files=files).json()["alignment"]
+    assert found["state"] == "aligned" and found["searched"] == [0, 0, 640, 480]
+    assert np.allclose(found["matrix"], shift, atol=3)
+
+
+def test_a_registered_pair_is_left_exactly_as_it_is(client, backends):
+    files = pair(ir=as_thermal(heat()), rgb=as_visible(scene()))
+    body = client.post("/api/v1/pairs", files=files).json()
+    assert (body["alignment"]["state"], body["warnings"]) == ("registered", [])
+    assert body["alignment"]["matrix"] == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    assert body["alignment"]["score"] > 0.3
+    assert np.array_equal(backends["yolov8n_mid_1024"].image[..., 3:], as_visible(scene()))
+
+
+def test_an_unalignable_pair_of_one_size_is_used_as_it_is_with_a_warning(client):
+    body = client.post("/api/v1/pairs", files=pair()).json()
+    assert body["alignment"]["state"] == "failed"
+    assert body["alignment"]["matrix"] == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    assert ["could not be aligned" in w for w in body["warnings"]] == [True]
+
+
+def test_an_unalignable_pair_of_two_sizes_is_refused(client, backends):
+    files = pair(ir=thermal_view(heat(seed=3), PLACEMENT, (300, 220)), rgb=as_visible(scene(seed=103)))
+    response = client.post("/api/v1/pairs", files=files)
+    assert response.status_code == 422
+    assert "could not be aligned" in response.json()["detail"]
+    assert backends == {}
+
+
+def test_an_uncertain_alignment_is_used_with_a_warning(client, monkeypatch):
+    monkeypatch.setattr(alignment, "SURE_MARGIN", 2.0)
+    body = client.post("/api/v1/pairs", files=raw_pair()).json()
+    assert body["alignment"]["state"] == "aligned"
+    assert ["alignment is uncertain" in w for w in body["warnings"]] == [True]
+
+
+def test_detector_problems_are_reported_before_aligning(client, monkeypatch):
+    monkeypatch.setattr(pipeline, "align", lambda *_: pytest.fail("aligned for a request that cannot run"))
+    options = {"options": json.dumps({"detector": "dmpv-yolov8n"})}
+    assert client.post("/api/v1/pairs", files=raw_pair(), data=options).status_code == 422
+
+
+def test_swapped_images_are_refused(client):
+    response = client.post("/api/v1/pairs", files=pair(ir=visible_frame(), rgb=thermal_frame()))
+    assert response.status_code == 422
+    assert "look swapped" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("frames", "words"),
+    [
+        ({"ir": rainbow(heat()), "rgb": as_visible(scene())}, "palette the model was trained on"),
+        ({"ir": as_thermal(heat(seed=1)), "rgb": as_thermal(heat(seed=2))}, "looks like a thermal one"),
+    ],
+)
+def test_a_doubtful_pair_is_detected_with_a_warning(client, frames, words):
+    response = client.post("/api/v1/pairs", files=pair(**frames), data=OFF)
+    assert response.status_code == 200
+    assert [words in w for w in response.json()["warnings"]] == [True]
+
+
+@pytest.mark.parametrize("which", ["ir", "rgb", "both"])
+@pytest.mark.parametrize("align", ["auto", "off"])
+def test_a_thin_picture_is_refused_before_it_is_blown_up(client, backends, monkeypatch, which, align):
+    thin = np.zeros((6000, 1, 3), np.uint8)
+    assert len(png(thin)) < 1000, "a few hundred bytes on the wire"
+    monkeypatch.setattr(cv2, "warpAffine", lambda *_, **__: pytest.fail("it was scaled"))
+    files = pair(ir=thin if which != "rgb" else None, rgb=thin if which != "ir" else None)
+    files["ir"] = ("ir.png", png(thin if which != "rgb" else thermal_frame()), "image/png")
+    response = client.post("/api/v1/pairs", files=files, data={"options": json.dumps({"align": align})})
+    assert response.status_code == 422
+    assert "1x6000" in response.json()["detail"] and "at least 64 pixels" in response.json()["detail"]
+    assert backends == {}
+
+
+def test_a_thin_visible_picture_alone_is_harmless(client, backends):
+    response = client.post("/api/v1/pairs", files=visible_alone(np.zeros((6000, 1, 3), np.uint8)))
+    assert response.status_code == 200
+    assert max(backends["yolov8n_rgb"].calls[0]["shape"]) <= 1920
+
+
+def test_a_recoloured_photo_is_refused_as_a_thermal_image(client, backends):
+    photo = as_visible(scene())
+    fake = cv2.applyColorMap(cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY), cv2.COLORMAP_INFERNO)
+    for options in ({}, {"align": "off"}):
+        data = {"options": json.dumps(options)}
+        response = client.post("/api/v1/pairs", files=pair(ir=fake, rgb=photo), data=data)
+        assert response.status_code == 422
+        assert "looks made from the visible one" in response.json()["detail"]
+    assert backends == {}
+
+
+def test_a_recoloured_cut_out_is_refused_too(client, backends):
+    photo = as_visible(scene())
+    cut = cv2.warpAffine(photo, PLACEMENT, (300, 220), flags=cv2.INTER_AREA | cv2.WARP_INVERSE_MAP)
+    fake = cv2.applyColorMap(cv2.cvtColor(cut, cv2.COLOR_BGR2GRAY), cv2.COLORMAP_INFERNO)
+    response = client.post("/api/v1/pairs", files=pair(ir=fake, rgb=photo))
+    assert response.status_code == 422 and backends == {}
+
+
+# ---- the visible image alone -------------------------------------------------------------------------------------
+
+
+def visible_alone(frame=None):
+    return {"rgb": ("rgb.png", png(visible_frame() if frame is None else frame), "image/png")}
+
+
+@pytest.mark.parametrize(
+    ("options", "ran", "weights"),
+    [
+        ({}, "dmpv-yolov8n", "yolov8n_rgb"),
+        ({"detector": "pair-yolo12n"}, "dmpv-yolo12n", "yolo12n_rgb"),
+    ],
+)
+def test_without_a_thermal_image_only_visible_faults_are_looked_for(client, backends, options, ran, weights):
+    data = {"options": json.dumps(options)}
+    response = client.post("/api/v1/pairs", files=visible_alone(), data=data)
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["mode"], body["detector"], body["alignment"], body["recoloured"]) == ("visible_only", ran, None, False)
+    assert body["counts"] == {"Bird Droppings": 1}, "the model's hotspot must not be reported"
+    assert body["not_checked"] == ["Single Hotspot", "Large-area Hotspot", "Diode Short Circuit"]
+    assert ["were not checked" in w for w in body["warnings"]] == [True]
+    assert list(backends) == [weights], "no pair model, no made-up thermal image"
+    assert backends[weights].calls[0]["shape"] == (120, 160, 3)
+
+
+def test_a_pair_checks_every_class(client):
+    body = client.post("/api/v1/pairs", files=pair(), data=OFF).json()
+    assert (body["mode"], body["not_checked"]) == ("pair", [])
+
+
+def test_thresholds_apply_to_the_visible_image_alone(client, backends):
+    data = {"options": json.dumps({"conf": 0.85, "iou": 0.5})}
+    assert client.post("/api/v1/pairs", files=visible_alone(), data=data).json()["counts"] == {}
+    assert backends["yolov8n_rgb"].calls[0] == {"shape": (120, 160, 3), "conf": 0.85, "iou": 0.5, "imgsz": 640}
+
+
+def test_the_visible_image_alone_can_be_rendered(client):
+    response = client.post("/api/v1/pairs?render=rgb", files=visible_alone())
+    assert response.headers["content-type"] == "image/jpeg"
+    assert decode_image(response.content).shape == (120, 160, 3)
+    response = client.post("/api/v1/pairs?render=ir", files=visible_alone())
+    assert response.status_code == 422 and "no thermal image to draw on" in response.json()["detail"]
+
+
+def test_a_thermal_picture_sent_as_the_visible_one_alone_gets_a_warning(client):
+    body = client.post("/api/v1/pairs", files=visible_alone(thermal_frame())).json()
+    assert [w for w in body["warnings"] if "looks like a thermal one" in w]
+
+
+def test_the_fallback_needs_the_visible_weights_not_the_pair_ones(make_client, tmp_path):
+    (tmp_path / "yolov8n_rgb.pt").write_bytes(b"x")
+    seen = FakeBackend(tmp_path / "yolov8n_rgb.pt")
+    client = make_client(registry_=DetectorRegistry(tmp_path, loader=lambda path: seen))
+    assert client.post("/api/v1/pairs", files=visible_alone()).status_code == 200
+    data = {"options": json.dumps({"detector": "pair-yolo12n"})}
+    response = client.post("/api/v1/pairs", files=visible_alone(), data=data)
+    assert response.status_code == 503 and "yolo12n_rgb.pt" in response.json()["detail"]
+
+
+def test_a_one_image_detector_is_refused_for_the_visible_image_alone_too(client):
+    data = {"options": json.dumps({"detector": "dmpv-yolov8n"})}
+    response = client.post("/api/v1/pairs", files=visible_alone(), data=data)
+    assert response.status_code == 422 and "for a pair use" in response.json()["detail"]
+
+
+def test_a_visible_image_alone_is_scaled_down_like_any_other(make_client):
+    client = make_client(max_image_side=80)
+    body = client.post("/api/v1/pairs", files=visible_alone()).json()
+    assert (body["width"], body["height"]) == (80, 60)
+
+
+def test_the_visible_image_is_always_needed(client):
+    files = pair()
+    del files["rgb"]
+    assert client.post("/api/v1/pairs", files=files).status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("options", "status", "words"),
+    [
+        ({"detector": "nope"}, 404, "unknown detector"),
+        ({"detector": "dmpv-yolov8n"}, 422, "for a pair use"),
+        ({"conf": 7}, 422, "conf"),
+        ({"align": "maybe"}, 422, "align"),
+    ],
+)
+def test_bad_pair_options_are_explained(client, options, status, words):
+    response = client.post("/api/v1/pairs", files=pair(), data={"options": json.dumps(options)})
+    assert response.status_code == status
+    assert words in json.dumps(response.json()["detail"])
+
+
+@pytest.mark.parametrize("which", ["ir", "rgb"])
+def test_a_pair_file_that_is_not_an_image_is_refused(client, which):
+    files = pair()
+    files[which] = ("x.jpg", b"#EXTM3U", "image/jpeg")
+    assert client.post("/api/v1/pairs", files=files).status_code == 415
+
+
+def test_each_image_of_a_pair_has_the_image_limit(make_client):
+    one = len(jpeg(thermal_frame()))
+    client = make_client(max_image_bytes=one)
+    big = {"rgb": ("rgb.jpg", jpeg(thermal_frame()) + b"0", "image/jpeg")}
+    response = client.post("/api/v1/pairs", files=pair() | big)
+    assert response.status_code == 413
+    assert "the visible image is larger" in response.json()["detail"]
+
+
+def test_two_images_at_the_limit_fit_in_one_request(make_client):
+    # Each is under its own limit; together they are over the limit for one image.
+    ir, rgb = png(thermal_frame()), png(visible_frame())
+    pad = 3 * MIB
+    client = make_client(max_image_bytes=pad + max(len(ir), len(rgb)))
+    files = {
+        "ir": ("ir.png", ir + b"\0" * pad, "image/png"),
+        "rgb": ("rgb.png", rgb + b"\0" * pad, "image/png"),
+    }
+    assert client.post("/api/v1/pairs", files=files, data=OFF).status_code == 200
+
+
+@pytest.mark.parametrize("kind", ["image", "video", "stream"])
+def test_pair_detectors_are_refused_where_there_is_one_input(client, tmp_path, kind):
+    options = {"detector": "pair-yolov8n"}
+    if kind == "image":
+        response = client.post("/api/v1/images", files=image(), data={"options": json.dumps(options)})
+    elif kind == "video":
+        path = write_video(tmp_path / "v.avi", [thermal_frame()] * 3)
+        files = {"file": ("v.avi", path.read_bytes(), "video/x-msvideo")}
+        response = client.post("/api/v1/videos", files=files, data={"options": json.dumps(options)})
+    else:
+        response = client.post("/api/v1/streams", json={"kind": "push", "options": options})
+    assert response.status_code == 422
+    assert "image pairs only" in response.json()["detail"]
 
 
 # ---- body limits -------------------------------------------------------------------------------------------------
@@ -386,7 +775,7 @@ def test_events_arrive_for_every_processed_frame_then_the_end(make_client):
         frames = []
         while (message := ws.receive_json())["type"] == "frame":
             frames.append(message)
-    assert message == {"type": "end", "state": "ended", "error": "the stream ended or dropped"}
+    assert message == {"type": "end", "state": "ended", "error": "the stream ended or dropped", "summary": None}
     assert [f["index"] for f in frames] == list(range(len(frames))) and frames
     first = frames[0]
     assert (first["modality"], first["width"], first["height"]) == ("ir", 160, 120)
@@ -510,7 +899,7 @@ def test_stopping_a_stream_ends_its_pusher_and_viewers(client, push_stream):
     ):
         viewer.receive_json()
         assert client.delete(f"/api/v1/streams/{push_stream}").status_code == 204
-        assert viewer.receive_json() == {"type": "end", "state": "stopped", "error": None}
+        assert viewer.receive_json() == {"type": "end", "state": "stopped", "error": None, "summary": None}
         pusher.send_bytes(jpeg(thermal_frame()))
         assert "stopped" in pusher.receive_json()["detail"]
         with pytest.raises(WebSocketDisconnect) as closed:

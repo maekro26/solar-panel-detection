@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     stream_allowed_hosts: CsvList = []  # empty: any host that passes the address checks
     stream_allow_private: bool = True  # drones, cameras and the bundled MediaMTX sit on private networks
     stream_max_fps: float = Field(10.0, gt=0)
+    video_max_fps: float = Field(25.0, gt=0)  # detected frames per second of a video played live
+    max_play_seconds: float = Field(1800.0, gt=0)  # a video played live is ended after this long
     stream_open_timeout_s: float = Field(10.0, gt=0)
     stream_read_timeout_s: float = Field(10.0, gt=0)
     stream_max_retries: int = Field(5, ge=0)

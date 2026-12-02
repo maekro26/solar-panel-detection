@@ -5,16 +5,18 @@ import type { Detection, DetectorInfo, FrameEvent, Options } from "../api";
 export const OPTIONS: Options = { detector: "dmpv-yolov8n", modality: "auto", conf: 0.25, iou: 0.7, show_all: false };
 
 export const DETECTORS: DetectorInfo[] = [
-  { key: "dmpv-yolov8n", label: "Drone frame · YOLOv8n", kind: "dmpv", classes: ["Single Hotspot"], modalities: ["ir", "rgb"], ready: true },
-  { key: "dmpv-yolo12n", label: "Drone frame · YOLO12n", kind: "dmpv", classes: ["Single Hotspot"], modalities: [], ready: false },
-  { key: "closeup-yolov8n", label: "Close-up photo · YOLOv8n", kind: "closeup", classes: ["dusty"], modalities: ["rgb"], ready: true },
+  { key: "dmpv-yolov8n", label: "Drone frame · YOLOv8n", kind: "dmpv", classes: ["Single Hotspot"], modalities: ["ir", "rgb"], paired: false, ready: true },
+  { key: "dmpv-yolo12n", label: "Drone frame · YOLO12n", kind: "dmpv", classes: ["Single Hotspot"], modalities: [], paired: false, ready: false },
+  { key: "closeup-yolov8n", label: "Close-up photo · YOLOv8n", kind: "closeup", classes: ["dusty"], modalities: ["rgb"], paired: false, ready: true },
+  { key: "pair-yolov8n", label: "Thermal + visible · YOLOv8n", kind: "dmpv", classes: ["Single Hotspot"], modalities: [], paired: true, ready: true },
+  { key: "pair-yolo12n", label: "Thermal + visible · YOLO12n", kind: "dmpv", classes: ["Single Hotspot"], modalities: [], paired: true, ready: false },
 ];
 
 export const HOTSPOT: Detection = { box: [10, 20, 50, 80], cls: "Single Hotspot", conf: 0.9, track_id: 1 };
 export const DROPPING: Detection = { box: [60, 60, 100, 100], cls: "Bird Droppings", conf: 0.95, track_id: null };
 
 export function frameEvent(index: number, detections: Detection[] = [HOTSPOT]): FrameEvent {
-  return { type: "frame", index, ts: 1_700_000_000 + index, modality: "ir", width: 160, height: 120, detections };
+  return { type: "frame", index, ts: 1_700_000_000 + index, time_s: null, duration_s: null, modality: "ir", width: 160, height: 120, detections };
 }
 
 export function json(body: unknown, status = 200): Response {

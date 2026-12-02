@@ -1,7 +1,18 @@
-# trained weights: copied in with scripts/sync_weights.sh, mounted into the backend container, never committed
-weights/
+# trained weights: only the released DM-PV models listed below are committed (copied in with scripts/sync_weights.sh).
+# Everything else stays out: other checkpoints, older copies in subfolders of weights/, downloaded base models.
 *.pt
 *.onnx
+weights/*
+!weights/yolov8n_ir.pt
+!weights/yolov8n_rgb.pt
+!weights/yolo12n_ir.pt
+!weights/yolo12n_rgb.pt
+!weights/yolov8n_mid_1024.pt
+!weights/yolo12n_mid_1024.pt
+
+# training runs, and the folders pvtrain lays the datasets out in (links to the images)
+training/runs/
+training/data/
 
 # local settings and secrets
 .env

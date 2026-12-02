@@ -61,7 +61,8 @@ async def stream_events(ws: WebSocket, services: Svc, stream_id: str) -> None:
             await ws.send_json({"type": "hello", "stream": session.info().model_dump(mode="json")})
             async for frame in frames:
                 await ws.send_json(frame.event())
-            await ws.send_json({"type": "end", "state": session.state, "error": session.last_error})
+            summary = session.summary.model_dump(mode="json") if session.summary else None
+            await ws.send_json({"type": "end", "state": session.state, "error": session.last_error, "summary": summary})
             await ws.close()
         finally:
             frames.close()
